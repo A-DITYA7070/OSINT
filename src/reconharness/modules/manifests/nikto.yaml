@@ -1,0 +1,40 @@
+id: nikto
+name: Nikto web server scan (Kali)
+description: Checks a web server for dangerous files, outdated software and risky configuration
+category: vuln
+mode: active           # several thousand requests per site; shows up clearly in server logs
+egress: targets        # network: only the site it was given
+license: GPL-2.0
+homepage: https://github.com/sullo/nikto
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: url
+  match: '^https?://[^/]+/$'     # the root of each site only, never every path another tool found
+# -Tuning x6: every test class except denial of service. -maxtime: stop after 10 minutes per site.
+command: ["nikto", "-h", "{{target}}", "-ask", "no", "-nointeractive", "-Tuning", "x6", "-maxtime", "600s",
+          "-Format", "json", "-output", "{{output_dir}}/nikto.json"]
+produces: [vulnerability]
+output:
+  format: json
+  file: nikto.json
+  map:
+    - each: "$.vulnerabilities[*]"
+      entity: vulnerability
+      # "<id> <message> @ <host>:<port><path>": the same check can match on several paths
+      value:
+        sep: " @ "
+        join:
+          - {join: ["$.id", "$.msg"], sep: " "}
+          - sep: ""
+            skip_missing: true
+            join: [{join: ["$._parent.host", "$._parent.port"], sep: ":"}, "$.url"]
+      attrs:
+        tool: nikto
+        name: "$.msg"
+        path: "$.url"
+        method: "$.method"
+        references: "$.references"
+limits: {timeout: 780, memory: 512m, cpus: 1.0, concurrency: 2}

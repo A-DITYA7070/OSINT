@@ -1,0 +1,25 @@
+id: nmap
+name: nmap port scan (Kali)
+description: Finds open TCP ports and identifies the service behind each one
+category: ports
+mode: active           # connects to 100 ports on every in-scope host and reads service banners
+egress: targets        # network: only the in-scope hosts in this batch
+license: NPSL
+homepage: https://nmap.org
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: [domain, subdomain]
+  batch: true
+  batch_size: 64
+# -sT: full TCP connect scan, the only kind that works without raw-socket privileges (the sandbox
+# drops every capability). -Pn: no ping, hosts behind a firewall still get scanned. -n: no reverse DNS.
+command: ["nmap", "-sT", "-Pn", "-n", "--top-ports", "100", "--open", "-sV", "--version-light", "-T3",
+          "--max-retries", "2", "--host-timeout", "5m", "-iL", "{{input_file}}", "-oX", "{{output_dir}}/nmap.xml"]
+produces: [service]
+output:
+  format: nmap-xml
+  file: nmap.xml
+limits: {timeout: 3600, memory: 512m, cpus: 1.0, concurrency: 1}

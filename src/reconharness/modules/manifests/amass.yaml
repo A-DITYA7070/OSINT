@@ -1,0 +1,38 @@
+id: amass
+name: OWASP Amass (Kali)
+description: Subdomain enumeration from many data sources, with DNS resolution of what it finds. Slow; capped at 10 minutes.
+category: subdomain
+# light, not passive: Amass v5 always resolves the names it finds, sending thousands of DNS queries
+# through ~50 public resolvers (measured on a small domain: ~3,500 queries in 150 s). Without
+# -active it opened no connection to the target's own hosts in that trace, so no HTTP/TLS probing.
+mode: light
+egress: internet       # network: third-party data sources plus public DNS resolvers
+license: Apache-2.0
+homepage: https://github.com/owasp-amass/amass
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: domain
+# Two steps, because Amass v5 `enum` only feeds a local database and prints no names:
+#   1. enum fills the database (under `timeout`: its own -timeout flag was not honoured in testing);
+#   2. subs reads the names back out.
+# The binary is called directly: Kali's /usr/bin/amass wrapper tries `sudo libpostal_data download`,
+# which cannot work in a no-new-privileges, read-only container.
+# The target is passed as a positional argument ($1) and never becomes part of the script text.
+command:
+  - sh
+  - -c
+  - 'A=/usr/lib/amass/amass; timeout 600 "$A" enum -nocolor -d "$1" >/dev/null 2>&1; exec "$A" subs -names -nocolor -d "$1"'
+  - amass
+  - "{{target}}"
+produces: [subdomain]
+output:
+  format: regex
+  map:
+    - pattern: '^(?P<name>[A-Za-z0-9_.-]+\.[A-Za-z]{2,})\s*$'
+      entity: subdomain
+      value: "$.name"
+      attrs: {seen_by: amass}
+limits: {timeout: 780, memory: 1g, cpus: 1.0, concurrency: 1}

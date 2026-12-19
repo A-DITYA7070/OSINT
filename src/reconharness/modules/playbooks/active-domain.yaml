@@ -1,0 +1,9 @@
+id: active-domain
+name: Active domain assessment
+description: Everything in the standard scan, plus port scanning, TLS checks, content discovery and vulnerability scanning. Loud and slow; needs written permission from the target's owner.
+max_mode: active
+max_depth: 4
+job_budget: 1500
+time_budget: 14400
+collectors: all
+analyzers: all

@@ -1,0 +1,33 @@
+id: whois
+name: whois (Kali)
+description: Registrant organisation, contact emails and nameservers from the registry's WHOIS record
+category: registration
+mode: passive          # asks the registry / registrar, never the target
+egress: internet       # network: registry and registrar WHOIS servers
+license: GPL-2.0
+homepage: https://github.com/rfc1036/whois
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: domain
+command: ["whois", "{{target}}"]
+produces: [organization, email, subdomain]
+output:
+  format: regex
+  map:
+    # privacy-proxy placeholders are not an organisation
+    - pattern: '(?i)^\s*Registrant Organi[sz]ation:[ \t]*(?!redacted|data redacted|not disclosed|privacy|withheld|n/a)(?P<org>\S[^\r\n]*?)\s*$'
+      entity: organization
+      value: "$.org"
+      attrs: {role: registrant, seen_by: whois}
+    - pattern: '(?P<email>[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)'
+      entity: email
+      value: "$.email"
+      attrs: {seen_by: whois}
+    - pattern: '(?i)^\s*Name Server:[ \t]*(?P<ns>[A-Za-z0-9.-]+)'
+      entity: subdomain
+      value: "$.ns"
+      attrs: {role: nameserver}
+limits: {timeout: 120, memory: 128m, cpus: 0.5, concurrency: 2}

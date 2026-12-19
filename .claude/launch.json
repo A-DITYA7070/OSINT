@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "reconharness-ui",
+      "runtimeExecutable": ".venv/Scripts/python.exe",
+      "runtimeArgs": ["-m", "reconharness.interfaces.cli", "serve", "--no-open", "--port", "8765"],
+      "port": 8765
+    }
+  ]
+}

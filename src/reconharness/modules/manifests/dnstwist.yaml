@@ -1,0 +1,30 @@
+id: dnstwist
+name: dnstwist (Kali)
+description: Registered lookalike domains (typosquats, homoglyphs, bit flips) that could be used for phishing
+category: brand
+mode: passive          # resolves other people's domains through public DNS; never contacts the target
+egress: internet       # network: public DNS for other people's domains
+license: Apache-2.0
+homepage: https://github.com/elceef/dnstwist
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: domain
+command: ["dnstwist", "--registered", "--format", "json", "--threads", "20", "{{target}}"]
+produces: [subdomain]
+output:
+  format: json
+  map:
+    # Lookalikes are other people's domains: they land out of scope and are never expanded.
+    - where_not: {fuzzer: "*original"}
+      entity: subdomain
+      value: "$.domain"
+      attrs:
+        lookalike: true
+        fuzzer: "$.fuzzer"
+        dns_a: "$.dns_a"
+        dns_mx: "$.dns_mx"
+        dns_ns: "$.dns_ns"
+limits: {timeout: 900, memory: 512m, cpus: 1.0, concurrency: 1}

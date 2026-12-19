@@ -1,0 +1,33 @@
+id: ffuf
+name: ffuf content discovery (Kali)
+description: Requests about 4,600 common file and folder names on each site to find unlinked content
+category: content
+mode: active           # brute-forces paths; 4,600 requests per site at up to 40 a second
+egress: targets        # network: only the site it was given
+license: MIT
+homepage: https://github.com/ffuf/ffuf
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: url
+  match: '^https?://[^/]+/$'
+# -ac: learn what a "not found" page looks like on this site and filter it out.
+command: ["ffuf", "-u", "{{target}}FUZZ", "-w", "/usr/share/dirb/wordlists/common.txt",
+          "-mc", "200,204,301,302,307,401,403", "-ac", "-rate", "40", "-t", "10", "-timeout", "10",
+          "-maxtime", "300", "-s", "-of", "json", "-o", "{{output_dir}}/ffuf.json"]
+produces: [url]
+output:
+  format: json
+  file: ffuf.json
+  map:
+    - each: "$.results[*]"
+      entity: url
+      value: "$.url"
+      attrs:
+        status: "$.status"
+        length: "$.length"
+        redirect: "$.redirectlocation"
+        found_by: ffuf
+limits: {timeout: 420, memory: 512m, cpus: 1.0, concurrency: 2}

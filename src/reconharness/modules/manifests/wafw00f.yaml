@@ -1,0 +1,33 @@
+id: wafw00f
+name: wafw00f (Kali)
+description: Detects web application firewalls in front of live web endpoints
+category: http
+# active, not light: to make a firewall show itself wafw00f sends requests carrying XSS, SQL injection
+# and path traversal test strings. A firewall will log those as attack attempts.
+mode: active
+egress: targets        # network: only the in-scope hosts in this batch
+license: BSD-3-Clause
+homepage: https://github.com/EnableSecurity/wafw00f
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: url
+  batch: true
+  batch_size: 200
+  match: '^https?://[^/]+/$'     # one check per site, not per path
+# No -a: with it wafw00f reports every match for a site (for example Cloudflare, then "Generic"), and
+# the last row overwrote the real vendor. Without it there is one row per site: the first named
+# vendor, or "Generic" only when no known vendor matched. It also sends fewer requests.
+command: ["wafw00f", "-i", "{{input_file}}", "-o", "{{output_dir}}/waf.json", "-f", "json"]
+produces: [url]
+output:
+  format: json
+  file: waf.json
+  map:
+    - where: {detected: true}
+      entity: url
+      value: "$.url"
+      attrs: {waf: "$.firewall", waf_vendor: "$.manufacturer"}
+limits: {timeout: 1200, memory: 512m, cpus: 1.0, concurrency: 1}

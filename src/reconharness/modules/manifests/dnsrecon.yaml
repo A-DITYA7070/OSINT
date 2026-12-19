@@ -1,0 +1,39 @@
+id: dnsrecon
+name: dnsrecon (Kali)
+description: Standard DNS enumeration (SOA, NS, A/AAAA, MX, SRV). No zone transfer attempt; that needs dnsrecon -a and belongs in an active-mode module
+category: dns
+mode: light            # ordinary queries to the target's own nameservers
+egress: dns            # network: DNS only, to any resolver or nameserver
+license: GPL-2.0
+homepage: https://github.com/darkoperator/dnsrecon
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: domain
+command: ["dnsrecon", "-d", "{{target}}", "-t", "std", "-j", "{{output_dir}}/dnsrecon.json"]
+produces: [subdomain, ip]
+output:
+  format: json
+  file: dnsrecon.json
+  map:
+    - where: {type: [A, AAAA]}
+      entity: subdomain
+      value: "$.name"
+      relations:
+        - {type: resolves_to, entity: ip, value: "$.address"}
+    - where: {type: CNAME}
+      entity: subdomain
+      value: "$.name"
+      relations:
+        - {type: cname_to, entity: subdomain, value: "$.target"}
+    - where: {type: NS}
+      entity: subdomain
+      value: "$.target"
+      attrs: {role: nameserver}
+    - where: {type: MX}
+      entity: subdomain
+      value: "$.exchange"
+      attrs: {role: mail}
+limits: {timeout: 600, memory: 512m, cpus: 1.0, concurrency: 2}

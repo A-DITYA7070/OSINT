@@ -1,0 +1,12 @@
+id: standard-domain
+name: Standard domain recon
+description: Passive enumeration plus DNS resolution and one HTTP request per host (light touch). No port or vulnerability scanning.
+max_mode: light
+max_depth: 3
+job_budget: 500
+time_budget: 3600
+collectors: all
+# amass is left out: it takes about 10 minutes per domain and, on the scans measured, returned no
+# names the faster sources had not already found. The active playbook still runs it.
+disabled: [amass]
+analyzers: all

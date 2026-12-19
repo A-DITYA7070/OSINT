@@ -1,0 +1,68 @@
+[project]
+name = "reconharness"
+version = "0.1.0"
+description = "Modular, model-agnostic OSINT recon platform: plug-in tools in Docker, an entity graph, evidence-backed reports, CLI and MCP."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Proprietary" }
+dependencies = [
+    "pydantic>=2.7",
+    "pyyaml>=6.0",
+    "typer>=0.12",
+    "rich>=13.7",
+    "jinja2>=3.1",
+    "httpx>=0.27",
+    "mcp>=1.2",
+    "fastapi>=0.110",
+    "uvicorn>=0.30",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.5", "mypy>=1.10", "types-PyYAML", "import-linter>=2.0"]
+
+[project.scripts]
+reconharness = "reconharness.interfaces.cli:app"
+
+[project.entry-points."reconharness.modules"]
+# Third-party packages register modules here, e.g.:
+# mymodule = "my_package.module:MyCollector"
+
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/reconharness"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "ASYNC", "S"]
+ignore = ["S101", "S603", "S607", "ASYNC109", "ASYNC240"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S"]
+"src/reconharness/modules/reporters/*" = ["E501"]
+"src/reconharness/modules/analyzers/*" = ["E501"]
+
+[tool.importlinter]
+root_package = "reconharness"
+
+[[tool.importlinter.contracts]]
+name = "Kernel never imports modules"
+type = "forbidden"
+source_modules = ["reconharness.core", "reconharness.sdk"]
+forbidden_modules = ["reconharness.modules", "reconharness.interfaces"]
+
+[[tool.importlinter.contracts]]
+name = "Modules only use the SDK"
+type = "forbidden"
+source_modules = ["reconharness.modules"]
+forbidden_modules = ["reconharness.core", "reconharness.interfaces"]

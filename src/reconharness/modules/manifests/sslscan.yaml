@@ -1,0 +1,23 @@
+id: sslscan
+name: sslscan TLS check (Kali)
+description: Lists TLS versions and ciphers a server accepts and checks its certificate
+category: tls
+mode: active           # several hundred TLS handshakes per host on port 443
+egress: targets        # network: only the in-scope hosts in this batch
+license: GPL-3.0
+homepage: https://github.com/rbsec/sslscan
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: [domain, subdomain]
+  batch: true
+  batch_size: 50
+command: ["sslscan", "--no-colour", "--connect-timeout=5", "--targets={{input_file}}",
+          "--xml={{output_dir}}/sslscan.xml"]
+produces: [service]
+output:
+  format: sslscan-xml
+  file: sslscan.xml
+limits: {timeout: 1800, memory: 256m, cpus: 1.0, concurrency: 1}

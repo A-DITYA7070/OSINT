@@ -1,0 +1,26 @@
+id: sublist3r
+name: Sublist3r (Kali)
+description: Passive subdomain enumeration from search engines and public DNS datasets
+category: subdomain
+mode: passive          # no -b (brute force) and no -p (port scan): third-party sources only
+egress: internet       # network: search engines and third-party data sources
+license: GPL-2.0
+homepage: https://github.com/aboul3la/Sublist3r
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: domain
+command: ["sublist3r", "-d", "{{target}}", "-n", "-o", "{{output_dir}}/subs.txt"]
+produces: [subdomain]
+output:
+  # regex rather than lines: some sources return several names glued together with "<BR>"
+  format: regex
+  file: subs.txt
+  map:
+    - pattern: '(?P<name>[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+)'
+      entity: subdomain
+      value: "$.name"
+      attrs: {seen_by: sublist3r}
+limits: {timeout: 600, memory: 256m, cpus: 0.5, concurrency: 1}

@@ -1,0 +1,26 @@
+id: subfinder
+name: Subfinder
+version: "2.x"
+description: Passive subdomain enumeration from many public sources
+category: subdomain
+mode: passive
+egress: internet       # network: third-party data sources
+license: MIT
+homepage: https://github.com/projectdiscovery/subfinder
+runtime:
+  type: docker
+  image: projectdiscovery/subfinder:latest   # pin by digest for reproducible scans
+input:
+  type: domain
+command: ["-d", "{{target}}", "-silent", "-json", "-all"]
+produces: [subdomain]
+output:
+  format: jsonl
+  map:
+    - entity: subdomain
+      value: "$.host"
+      attrs: {source: "$.source"}
+      relations:
+        - {type: has_subdomain, entity: domain, value: "$.input", direction: in}
+# Optional API keys for extra sources go in subfinder's provider config; see docs.
+limits: {timeout: 900, memory: 512m, cpus: 1.0, concurrency: 2}

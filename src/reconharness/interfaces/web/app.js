@@ -1,0 +1,410 @@
+"use strict";
+// Scan results contain text chosen by the target (page titles, banners, DNS records).
+// Every value is written with textContent through el(); nothing here builds HTML from data.
+
+const view = document.getElementById("view");
+const state = { meta: null, metaPromise: null, timer: null, tab: "findings", gen: 0 };
+
+function el(tag, props, ...kids) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === "class") node.className = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else if (k === "checked" || k === "disabled" || k === "hidden" || k === "value") node[k] = v;
+    else node.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid === null || kid === undefined || kid === false) continue;
+    node.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  }
+  return node;
+}
+
+async function api(path, options) {
+  const opts = Object.assign({ credentials: "same-origin", headers: {} }, options || {});
+  if (opts.body !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(opts.body);
+  }
+  if (opts.method && opts.method !== "GET") opts.headers["X-RH-Request"] = "1";
+  const res = await fetch(path, opts);
+  let data = null;
+  try { data = await res.json(); } catch (e) { data = null; }
+  if (!res.ok) {
+    const err = new Error((data && (data.error || data.detail)) || ("Request failed (" + res.status + ")"));
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+function toast(msg, bad) {
+  const t = document.getElementById("toast");
+  t.textContent = msg;
+  t.className = "toast" + (bad ? " bad" : "");
+  t.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => { t.hidden = true; }, 5000);
+}
+
+// A slow request must never paint over a page the tester has since moved on to: every render
+// carries the navigation number it belongs to and is dropped if a newer one has started.
+function show(gen, ...nodes) { if (gen === state.gen) view.replaceChildren(...nodes); }
+function when(iso) { return iso ? new Date(iso).toLocaleString() : ""; }
+function span(seconds) {
+  seconds = Math.round(seconds);
+  if (seconds < 60) return seconds + "s";
+  if (seconds < 3600) return Math.floor(seconds / 60) + "m " + (seconds % 60) + "s";
+  return Math.floor(seconds / 3600) + "h " + Math.floor((seconds % 3600) / 60) + "m";
+}
+const MODE_LABEL = { passive: "Passive", light: "Standard", active: "Active" };
+function modeBadge(mode) { return el("span", { class: "badge " + mode }, MODE_LABEL[mode] || mode); }
+function statusBadge(status) { return el("span", { class: "badge " + status }, status); }
+const SEVS = ["critical", "high", "medium", "low", "info"];
+function sevChips(counts) {
+  const chips = SEVS.filter((s) => counts[s]).map((s) => el("span", { class: "sev " + s }, counts[s] + " " + s));
+  return chips.length ? el("div", { class: "chips" }, chips) : el("span", { class: "muted" }, "none");
+}
+function total(counts) { return Object.values(counts || {}).reduce((a, b) => a + b, 0); }
+
+// ---- scans list ---------------------------------------------------------------
+async function scansView(gen) {
+  const data = await api("/api/scans");
+  const head = el("div", { class: "row spread" },
+    el("div", {}, el("h1", {}, "Scans"), el("p", { class: "muted" }, "Every scan run from this installation.")),
+    el("a", { class: "btn", href: "#/new" }, "New scan"));
+  if (!data.scans.length) {
+    show(gen, head, el("div", { class: "panel empty" }, "No scans yet. Start one from New scan."));
+    return;
+  }
+  const rows = data.scans.map((s) => el("tr", { class: "click", onclick: () => { location.hash = "#/scan/" + s.id; } },
+    el("td", {}, el("a", { href: "#/scan/" + s.id, class: "wrap" }, s.target), el("div", { class: "kv mono" }, s.id)),
+    el("td", {}, modeBadge(s.mode)),
+    el("td", {}, statusBadge(s.status)),
+    el("td", {}, when(s.created)),
+    el("td", {}, total(s.counts)),
+    el("td", {}, sevChips(s.findings))));
+  show(gen, head, el("div", { class: "panel" }, el("table", {},
+    el("thead", {}, el("tr", {}, ["Target", "Depth", "Status", "Started", "Assets", "Findings"].map((h) => el("th", {}, h)))),
+    el("tbody", {}, rows))));
+  if (gen === state.gen && data.scans.some((s) => s.running)) state.timer = setTimeout(route, 5000);
+}
+
+// ---- new scan -----------------------------------------------------------------
+function listOf(text) { return text.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean); }
+
+async function newView(gen) {
+  const meta = state.meta;
+  const form = { level: "passive", active: false };
+  const target = el("input", { type: "text", placeholder: "example.com", autocomplete: "off", spellcheck: "false" });
+  const extra = el("input", { type: "text", placeholder: "example.org, example.net", autocomplete: "off" });
+  const exclude = el("input", { type: "text", placeholder: "legacy.example.com", autocomplete: "off" });
+  const attest = el("input", { type: "checkbox", id: "attest" });
+  const attestText = el("label", { for: "attest" });
+  const attestRow = el("div", { class: "attest" }, attest, attestText);
+  const error = el("p", { class: "error", hidden: true });
+  const submit = el("button", { class: "primary", type: "submit" });
+  const activeTools = meta.tools.filter((t) => t.mode === "active");
+
+  const levelCards = {};
+  function levelCard(id, title, text) {
+    const radio = el("input", { type: "radio", name: "level", value: id, checked: form.level === id,
+      onchange: () => { form.level = id; paint(); } });
+    levelCards[id] = { card: el("label", { class: "choice" }, radio, el("div", {}, el("b", {}, title), el("small", {}, text))), radio };
+    return levelCards[id].card;
+  }
+  const activeSwitch = el("input", { type: "checkbox", id: "active", disabled: !meta.allow_active,
+    onchange: (e) => { form.active = e.target.checked; attest.checked = false; paint(); } });
+  const activeDetail = el("div", { class: "detail", hidden: true },
+    el("div", {}, "These tools will run against every in-scope host and site:"),
+    el("ul", {}, activeTools.map((t) => el("li", {}, el("b", {}, t.id), " \u2014 " + t.description,
+      t.ready ? null : el("span", { class: "badge notready" }, "not installed")))),
+    el("div", {}, "Expect thousands of requests per site, entries in the target's logs and alerts, and a run time of " +
+      "hours on a large scope. Denial-of-service and brute-force checks are excluded. Only start this with written " +
+      "permission from the owner."));
+  const activeHint = el("div", { class: "muted" });
+  const activeBox = el("div", { class: "activebox" },
+    el("div", { class: "head" },
+      el("span", { class: "switch" }, activeSwitch, el("i", {})),
+      el("label", { for: "active", class: "grow" }, el("b", {}, "Active scanning"),
+        activeHint)),
+    activeDetail);
+
+  function paint() {
+    for (const [id, c] of Object.entries(levelCards)) {
+      const on = form.active ? id === "standard" : form.level === id;
+      c.radio.checked = on;
+      c.radio.disabled = form.active;
+      c.card.className = "choice" + (on ? " on" : "") + (form.active && !on ? " off" : "");
+    }
+    activeBox.className = "activebox" + (form.active ? " on" : "");
+    activeDetail.hidden = !form.active;
+    activeHint.textContent = !meta.allow_active
+      ? "Switched off for this installation (allow_active: false in config.yaml)."
+      : (form.active ? "On: port, TLS, content and vulnerability scans will run in this scan."
+        : "Off: no port, vulnerability or content scans. Switch on to add them to this scan.");
+    const touches = form.active || form.level === "standard";
+    attestRow.hidden = !touches;
+    attestText.textContent = form.active
+      ? "I have written permission from the owner of this target to run active scans against it."
+      : "I have permission from the owner of this target to assess it.";
+    submit.textContent = form.active ? "Start active scan" : (form.level === "standard" ? "Start standard scan" : "Start passive scan");
+    submit.className = form.active ? "danger" : "primary";
+  }
+
+  async function onSubmit(e) {
+    e.preventDefault();
+    error.hidden = true;
+    const touches = form.active || form.level === "standard";
+    if (!target.value.trim()) { error.textContent = "Enter a target domain."; error.hidden = false; return; }
+    if (touches && !attest.checked) {
+      error.textContent = "Confirm you have permission before starting a scan that contacts the target.";
+      error.hidden = false;
+      return;
+    }
+    submit.disabled = true;
+    try {
+      const scan = await api("/api/scans", { method: "POST", body: {
+        target: target.value.trim(), level: form.active ? "standard" : form.level, active: form.active,
+        authorized: touches && attest.checked, extra_scope: listOf(extra.value), exclude: listOf(exclude.value) } });
+      location.hash = "#/scan/" + scan.id;
+    } catch (err) {
+      error.textContent = err.message;
+      error.hidden = false;
+      submit.disabled = false;
+    }
+  }
+
+  show(gen, el("h1", {}, "New scan"),
+    el("p", { class: "muted" }, "Choose how far the scan may go. Nothing is sent to the target unless you choose it."),
+    meta.egress === "enforce" ? null : el("div", { class: "banner red" }, "Egress guard is off (egress: off in config.yaml). Tool containers have unrestricted network access; scope is not enforced at the network level."),
+    el("form", { class: "form", onsubmit: onSubmit },
+      el("label", { class: "field" }, el("span", {}, "Target domain"),
+        el("small", {}, "The root domain. Its subdomains are in scope."), target),
+      el("label", { class: "field" }, el("span", {}, "Additional in-scope domains"),
+        el("small", {}, "Optional. Other root domains the same owner has approved."), extra),
+      el("label", { class: "field" }, el("span", {}, "Hosts to leave out"),
+        el("small", {}, "Optional. These hosts and their subdomains are never contacted."), exclude),
+      el("h2", {}, "Scan depth"),
+      levelCard("passive", "Passive", meta.levels.passive || "Third-party data only."),
+      levelCard("standard", "Standard", meta.levels.standard || "Adds DNS lookups and one web request per host."),
+      activeBox, attestRow, error,
+      el("div", { class: "row" }, submit, el("a", { class: "btn", href: "#/" }, "Cancel"))));
+  paint();
+  target.focus();
+}
+
+// ---- scan detail --------------------------------------------------------------
+async function scanView(id, gen) {
+  const scan = await api("/api/scans/" + id);
+  const counts = scan.counts || {};
+  const header = el("div", { class: "row spread" },
+    el("div", {},
+      el("h1", { class: "wrap" }, scan.target),
+      el("div", { class: "row" }, modeBadge(scan.mode), statusBadge(scan.status),
+        el("span", { class: "kv mono" }, scan.id),
+        el("span", { class: "kv" }, "Started " + when(scan.created)),
+        scan.finished ? el("span", { class: "kv" }, "Took " + span((new Date(scan.finished) - new Date(scan.created)) / 1000)) : null)),
+    el("div", { class: "row" },
+      scan.running ? el("button", { class: "ghost-danger", onclick: () => cancel(id) }, "Stop scan") : null,
+      el("a", { class: "btn", href: "/api/scans/" + id + "/report.html", target: "_blank", rel: "noopener" }, "Open report"),
+      el("a", { class: "btn", href: "/api/scans/" + id + "/report.md" }, "Markdown"),
+      el("a", { class: "btn", href: "/api/scans/" + id + "/report.json" }, "JSON")));
+  const notes = [];
+  if (scan.mode === "active") notes.push(el("div", { class: "banner red" }, "Active scan: port, TLS, content and vulnerability tools " + (scan.running ? "are running" : "ran") + " against the in-scope hosts."));
+  if (scan.status === "interrupted") notes.push(el("div", { class: "banner" }, "This scan is not running in this server. It was started elsewhere or stopped before it finished. Results collected so far are shown."));
+  if (scan.error) notes.push(el("div", { class: "banner red wrap" }, "Scan failed: " + scan.error));
+  if (scan.live && Object.keys(scan.live.unavailable_modules || {}).length) {
+    notes.push(el("div", { class: "banner" }, "Tools skipped because they are not installed: " + Object.keys(scan.live.unavailable_modules).join(", ") + ". Run 'reconharness pull'."));
+  }
+  const tiles = el("div", { class: "tiles" },
+    [["Subdomains", counts.subdomain], ["Web endpoints", counts.url], ["Open services", counts.service],
+     ["Scanner matches", counts.vulnerability], ["IP addresses", counts.ip], ["Findings", total(scan.findings)]]
+      .map(([label, n]) => el("div", { class: "tile" }, el("b", {}, n || 0), el("span", {}, label))));
+  const body = el("div", {});
+  const tabs = el("div", { class: "tabs", role: "tablist" }, [["findings", "Findings"], ["assets", "Assets"], ["activity", "Activity"], ["evidence", "Evidence"]]
+    .map(([key, label]) => el("button", { class: state.tab === key ? "on" : "", role: "tab", onclick: () => { state.tab = key; route(); } }, label)));
+  show(gen, header, ...notes, tiles, tabs, body);
+  if (gen !== state.gen) return;
+  if (state.tab === "findings") await findingsTab(id, body);
+  else if (state.tab === "assets") await assetsTab(id, body);
+  else if (state.tab === "activity") await activityTab(id, scan, body);
+  else await evidenceTab(id, body);
+  // refresh while it runs, but never while the tester is typing in the asset search or reading raw output
+  if (gen === state.gen && scan.running && state.tab !== "assets" && !document.querySelector("pre.raw")) {
+    state.timer = setTimeout(route, 4000);
+  }
+}
+
+async function cancel(id) {
+  if (!window.confirm("Stop this scan? Running tools are stopped and results so far are kept.")) return;
+  try { await api("/api/scans/" + id + "/cancel", { method: "POST" }); toast("Stopping the scan."); route(); }
+  catch (err) { toast(err.message, true); }
+}
+
+async function findingsTab(id, body) {
+  const data = await api("/api/scans/" + id + "/findings");
+  if (!data.findings.length) {
+    body.replaceChildren(el("div", { class: "panel empty" }, "No findings yet. They are written when collection finishes."));
+    return;
+  }
+  body.replaceChildren(el("div", { class: "panel" }, data.findings.map((f) => el("div", { class: "finding" },
+    el("div", {}, el("span", { class: "sev " + f.severity }, f.severity), el("span", { class: "title wrap" }, f.title)),
+    el("p", { class: "wrap" }, f.description),
+    el("div", { class: "kv wrap" }, "Based on " + f.entity_keys.length + " asset(s): " + f.entity_keys.slice(0, 6).join(", ") + (f.entity_keys.length > 6 ? " ..." : "")),
+    f.evidence_ids.length ? el("div", { class: "kv mono wrap" }, "Evidence: " + f.evidence_ids.slice(0, 6).join(", ") + (f.evidence_ids.length > 6 ? " ..." : "")) : null))));
+}
+
+const assetFilter = { type: "", scope: "in", q: "" };
+function attrText(attrs) {
+  return Object.entries(attrs || {}).filter(([k]) => k !== "seen_by" && k !== "description")
+    .map(([k, v]) => k + ": " + (Array.isArray(v) ? v.join(", ") : String(v))).join(" \u00b7 ").slice(0, 400);
+}
+async function assetsTab(id, body) {
+  const table = el("div", {});
+  async function load() {
+    const q = new URLSearchParams({ limit: "300" });
+    if (assetFilter.type) q.set("type", assetFilter.type);
+    if (assetFilter.scope) q.set("scope", assetFilter.scope);
+    if (assetFilter.q) q.set("q", assetFilter.q);
+    const data = await api("/api/scans/" + id + "/entities?" + q.toString());
+    if (!data.items.length) { table.replaceChildren(el("div", { class: "panel empty" }, "Nothing matches.")); return; }
+    table.replaceChildren(el("div", { class: "panel" },
+      el("p", { class: "kv" }, "Showing " + data.items.length + " of " + data.total),
+      el("table", {}, el("thead", {}, el("tr", {}, ["Type", "Value", "Scope", "Found by", "Details"].map((h) => el("th", {}, h)))),
+        el("tbody", {}, data.items.map((e) => el("tr", {},
+          el("td", {}, e.type), el("td", { class: "wrap mono" }, e.value),
+          el("td", {}, el("span", { class: "badge" }, e.scope)), el("td", { class: "kv" }, e.sources.join(", ")),
+          el("td", { class: "kv wrap" }, attrText(e.attrs))))))));
+  }
+  const typeSel = el("select", { "aria-label": "Asset type", onchange: (e) => { assetFilter.type = e.target.value; load(); } },
+    el("option", { value: "" }, "All types"), state.meta.entity_types.map((t) => el("option", { value: t }, t)));
+  typeSel.value = assetFilter.type;
+  const scopeSel = el("select", { "aria-label": "Scope", onchange: (e) => { assetFilter.scope = e.target.value; load(); } },
+    el("option", { value: "in" }, "In scope"), el("option", { value: "" }, "All"), el("option", { value: "out" }, "Out of scope"),
+    el("option", { value: "unknown" }, "Unknown scope"));
+  scopeSel.value = assetFilter.scope;
+  const search = el("input", { type: "text", placeholder: "Filter by value", value: assetFilter.q, "aria-label": "Filter assets",
+    oninput: (e) => { assetFilter.q = e.target.value; clearTimeout(search.t); search.t = setTimeout(load, 250); } });
+  body.replaceChildren(el("div", { class: "row", style: null }, typeSel, scopeSel, el("div", { class: "grow" }, search),
+    el("button", { onclick: load }, "Refresh")), table);
+  table.className = "gap";
+  await load();
+}
+
+function eventLine(ev) {
+  const p = ev.payload || {};
+  const t = new Date(ev.ts).toLocaleTimeString();
+  if (ev.type === "job.started") return t + "  started " + p.module + " on " + p.inputs + " input(s)";
+  if (ev.type === "job.completed") return t + "  finished " + p.module + ", " + p.produced + " new";
+  if (ev.type === "job.failed") return t + "  failed " + p.module + ": " + String(p.error || "").slice(0, 160);
+  if (ev.type === "finding.created") return t + "  finding (" + p.severity + ") " + p.title;
+  if (ev.type === "scan.completed") return t + "  scan " + p.status;
+  if (ev.type === "scan.collection_done") return t + "  collection finished, analysing";
+  if (ev.type === "log") return t + "  " + p.message;
+  return null;
+}
+async function activityTab(id, scan, body) {
+  const rows = scan.modules.map((m) => el("tr", {},
+    el("td", {}, el("b", {}, m.module), m.last_error ? el("div", { class: "kv wrap" }, m.last_error) : null),
+    el("td", {}, m.mode ? modeBadge(m.mode) : ""),
+    el("td", {}, m.running ? statusBadge("running") : (m.failed ? statusBadge("failed") : statusBadge("completed"))),
+    el("td", {}, m.jobs), el("td", {}, m.failed), el("td", {}, m.produced), el("td", {}, span(m.seconds))));
+  const data = await api("/api/scans/" + id + "/events?after=0");
+  const lines = data.events.map(eventLine).filter(Boolean).slice(-150).reverse();
+  body.replaceChildren(
+    scan.modules.length ? el("div", { class: "panel" }, el("table", {},
+      el("thead", {}, el("tr", {}, ["Tool", "Kind", "State", "Jobs", "Failed", "New assets", "Time"].map((h) => el("th", {}, h)))),
+      el("tbody", {}, rows))) : el("div", { class: "panel empty" }, "No tool has started yet."),
+    el("h2", {}, "Live activity"),
+    lines.length ? el("div", { class: "panel feed mono" }, lines.map((l) => el("div", { class: "wrap" }, l)))
+      : el("div", { class: "panel empty" }, "Live activity is kept only while the server that ran the scan is up."));
+}
+
+async function evidenceTab(id, body) {
+  const data = await api("/api/scans/" + id + "/evidence");
+  if (!data.evidence.length) { body.replaceChildren(el("div", { class: "panel empty" }, "No raw tool output recorded yet.")); return; }
+  const viewer = el("div", {});
+  async function open(ev) {
+    try {
+      const d = await api("/api/scans/" + id + "/evidence/" + ev.id);
+      viewer.replaceChildren(el("h2", {}, "Raw output of " + d.module + (d.truncated ? " (first part)" : "")),
+        el("pre", { class: "raw mono" }, d.text || "(empty)"));
+      viewer.scrollIntoView({ behavior: "smooth" });
+    } catch (err) { toast(err.message, true); }
+  }
+  body.replaceChildren(el("div", { class: "panel" },
+    el("p", { class: "kv" }, "Raw output of every tool run, with its SHA-256. Integrity compares the file on disk with the recorded hash."),
+    el("table", {}, el("thead", {}, el("tr", {}, ["Tool", "ID", "Bytes", "SHA-256", "Integrity", ""].map((h) => el("th", {}, h)))),
+      el("tbody", {}, data.evidence.map((ev) => el("tr", {},
+        el("td", {}, ev.module), el("td", { class: "mono" }, ev.id), el("td", {}, ev.bytes),
+        el("td", { class: "mono wrap" }, ev.sha256), el("td", {}, statusBadge(ev.integrity)),
+        el("td", {}, el("button", { onclick: () => open(ev) }, "View"))))))), viewer);
+}
+
+// ---- tools and audit ----------------------------------------------------------
+const EGRESS_LABEL = { internet: "Public internet only", dns: "DNS only", targets: "In-scope hosts only",
+  host: "Runs on this machine, fixed data source" };
+async function toolsView(gen) {
+  const meta = await api("/api/meta");
+  state.meta = meta;
+  show(gen, el("h1", {}, "Tools"),
+    el("p", { class: "muted" }, "Passive tools never contact the target. Standard tools make ordinary DNS and web requests. Active tools scan it and run only when active scanning is switched on for a scan. Network access is what the egress guard lets each tool's container reach."),
+    el("div", { class: "panel" }, el("table", {},
+      el("thead", {}, el("tr", {}, ["Tool", "Kind", "What it does", "Network access", "Reads", "Finds", "State"].map((h) => el("th", {}, h)))),
+      el("tbody", {}, meta.tools.map((t) => el("tr", {},
+        el("td", {}, el("b", {}, t.id)), el("td", {}, modeBadge(t.mode)), el("td", { class: "wrap" }, t.description),
+        el("td", { class: "kv" }, meta.egress === "enforce" || t.egress === "host" ? (EGRESS_LABEL[t.egress] || t.egress) : "Unrestricted (guard off)"),
+        el("td", { class: "kv" }, t.consumes.join(", ")), el("td", { class: "kv" }, t.produces.join(", ")),
+        el("td", {}, t.ready ? el("span", { class: "badge ready" }, "ready") : el("span", { class: "badge notready", title: t.detail }, "not installed"))))))));
+}
+
+async function auditView(gen) {
+  const data = await api("/api/audit?limit=200&verify=true");
+  const chain = data.chain;
+  show(gen, el("h1", {}, "Audit log"),
+    el("p", { class: "muted" }, "Who started what, on which target, and when. Each entry carries the hash of the one before it."),
+    chain.ok ? el("div", { class: "banner good" }, "Chain intact: " + chain.entries + " entries verified.")
+      : el("div", { class: "banner red" }, "Chain broken at entry " + chain.bad_seq + ": " + chain.reason + "."),
+    el("div", { class: "panel" }, el("table", {},
+      el("thead", {}, el("tr", {}, ["#", "Time", "Who", "Via", "Action", "Scan", "Detail"].map((h) => el("th", {}, h)))),
+      el("tbody", {}, data.entries.slice().reverse().map((e) => el("tr", {},
+        el("td", {}, e.seq), el("td", {}, when(e.ts)), el("td", { class: "wrap" }, e.actor), el("td", {}, e.interface),
+        el("td", {}, el("b", {}, e.action)),
+        el("td", { class: "mono" }, e.scan_id ? el("a", { href: "#/scan/" + e.scan_id }, e.scan_id) : ""),
+        el("td", { class: "kv wrap mono" }, JSON.stringify(e.detail).slice(0, 260))))))));
+}
+
+// ---- router -------------------------------------------------------------------
+async function route() {
+  clearTimeout(state.timer);
+  const hash = location.hash || "#/";
+  const name = hash.startsWith("#/scan/") ? "scans" : (hash.slice(2) || "scans");
+  for (const a of document.querySelectorAll("#nav a")) a.className = a.dataset.nav === name ? "on" : "";
+  const gen = ++state.gen;
+  try {
+    if (!state.meta) {
+      state.metaPromise = state.metaPromise || api("/api/meta");
+      try { state.meta = await state.metaPromise; } finally { state.metaPromise = null; }
+      document.getElementById("who").textContent = state.meta.actor + " \u00b7 v" + state.meta.version;
+    }
+    if (gen !== state.gen) return;
+    if (hash.startsWith("#/scan/")) await scanView(hash.slice(7), gen);
+    else if (hash === "#/new") await newView(gen);
+    else if (hash === "#/tools") await toolsView(gen);
+    else if (hash === "#/audit") await auditView(gen);
+    else await scansView(gen);
+  } catch (err) {
+    if (gen !== state.gen) return;
+    if (err.status === 401) {
+      show(gen, el("div", { class: "panel" }, el("h1", {}, "Sign in"),
+        el("p", {}, "Open the sign-in link printed by 'reconharness serve' in your terminal. It is valid for that run only.")));
+    } else {
+      show(gen, el("div", { class: "panel" }, el("h1", {}, "Something went wrong"), el("p", { class: "error wrap" }, err.message),
+        el("button", { onclick: route }, "Try again")));
+    }
+  }
+}
+window.addEventListener("hashchange", () => { if (!location.hash.startsWith("#/scan/")) state.tab = "findings"; route(); });
+route();

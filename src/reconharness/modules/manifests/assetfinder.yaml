@@ -1,0 +1,22 @@
+id: assetfinder
+name: assetfinder (Kali)
+description: Fast passive subdomain discovery
+category: subdomain
+mode: passive
+egress: internet       # network: third-party data sources
+license: MIT
+homepage: https://github.com/tomnomnom/assetfinder
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: domain
+command: ["assetfinder", "--subs-only", "{{target}}"]
+produces: [subdomain]
+output:
+  format: lines
+  map:
+    - entity: subdomain
+      value: "$.line"
+limits: {timeout: 600, memory: 256m, cpus: 0.5, concurrency: 2}

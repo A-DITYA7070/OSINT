@@ -1,0 +1,29 @@
+id: theharvester
+name: theHarvester (Kali)
+description: Emails, hostnames and IPs from search engines and public data sources
+category: people
+mode: passive
+egress: internet       # network: search engines and third-party data sources
+license: GPL-2.0
+homepage: https://github.com/laramies/theHarvester
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: domain
+command: ["theHarvester", "-d", "{{target}}", "-b", "all", "-l", "500", "-f", "{{output_dir}}/harvester"]
+produces: [subdomain, email, ip]
+output:
+  format: json
+  file: harvester.json
+  map:
+    - entity: subdomain
+      value: "$.hosts[*]"
+      transform: {split: ":", index: 0}
+      attrs: {seen_by: theharvester}
+    - entity: email
+      value: "$.emails[*]"
+    - entity: ip
+      value: "$.ips[*]"
+limits: {timeout: 900, memory: 768m, cpus: 1.0, concurrency: 1}

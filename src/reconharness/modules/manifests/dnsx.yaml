@@ -1,0 +1,29 @@
+id: dnsx
+name: dnsx resolver
+version: "1.x"
+description: Resolves hostnames to A/AAAA records and CNAMEs
+category: dns
+mode: light            # DNS queries go to resolvers, not the target's web servers
+egress: dns            # network: DNS only, to any resolver or nameserver
+license: MIT
+homepage: https://github.com/projectdiscovery/dnsx
+runtime:
+  type: docker
+  image: projectdiscovery/dnsx:latest
+input:
+  type: [domain, subdomain]
+  batch: true
+  batch_size: 1000
+command: ["-l", "{{input_file}}", "-silent", "-json", "-a", "-aaaa", "-cname", "-resp", "-rl", "150"]
+produces: [ip, subdomain]
+output:
+  format: jsonl
+  map:
+    - entity: subdomain
+      value: "$.host"
+      attrs: {dns_status: "$.status_code"}
+      relations:
+        - {type: resolves_to, entity: ip, value: "$.a[*]"}
+        - {type: resolves_to, entity: ip, value: "$.aaaa[*]"}
+        - {type: cname_to, entity: subdomain, value: "$.cname[*]"}
+limits: {timeout: 900, memory: 512m, cpus: 1.0, concurrency: 2}

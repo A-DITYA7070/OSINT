@@ -1,0 +1,9 @@
+id: passive-domain
+name: Passive domain recon
+description: Third-party data only. Never sends traffic to the target.
+max_mode: passive
+max_depth: 3
+job_budget: 200
+time_budget: 1800
+collectors: all
+analyzers: all

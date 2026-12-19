@@ -1,0 +1,35 @@
+id: httpx
+name: httpx web probe
+version: "1.x"
+description: Finds live web servers; records status, title, technologies and server
+category: http
+mode: light            # one ordinary HTTP request per host; redirects are followed on the same host only,
+egress: targets        # network: only the in-scope hosts in this batch
+                       # so a redirect can never pull the probe onto an out-of-scope host
+license: MIT
+homepage: https://github.com/projectdiscovery/httpx
+runtime:
+  type: docker
+  image: projectdiscovery/httpx:latest
+input:
+  type: [domain, subdomain]
+  batch: true
+  batch_size: 500
+command: ["-l", "{{input_file}}", "-silent", "-json", "-no-color", "-title", "-status-code", "-tech-detect",
+          "-web-server", "-follow-host-redirects", "-rl", "50", "-timeout", "10"]
+produces: [url]
+output:
+  format: jsonl
+  map:
+    - entity: url
+      value: "$.url"
+      attrs:
+        status: "$.status_code"
+        title: "$.title"
+        tech: "$.tech"
+        webserver: "$.webserver"
+        cdn: "$.cdn_name"
+        final_url: "$.final_url"
+      relations:
+        - {type: has_url, entity: subdomain, value: "$.input", direction: in}
+limits: {timeout: 1200, memory: 768m, cpus: 1.0, concurrency: 2}

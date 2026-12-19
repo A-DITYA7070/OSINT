@@ -1,0 +1,31 @@
+id: whatweb
+name: WhatWeb (Kali)
+description: Identifies web technologies (CMS, frameworks, servers, analytics) on live web endpoints
+category: http
+mode: light            # aggression 1: a single ordinary GET per URL; redirects followed on the same site only
+egress: targets        # network: only the in-scope hosts in this batch
+license: GPL-2.0
+homepage: https://github.com/urbanadventurer/WhatWeb
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: url
+  batch: true
+  batch_size: 200
+command: ["whatweb", "-a", "1", "--no-errors", "--color=never", "--follow-redirect=same-site", "-t", "10",
+          "--open-timeout", "10", "-i", "{{input_file}}", "--log-json={{output_dir}}/whatweb.json"]
+produces: [url]
+output:
+  format: json
+  file: whatweb.json
+  map:
+    - entity: url
+      value: "$.target"
+      attrs:
+        whatweb: "$.plugins[keys]"                      # names of every plugin that matched
+        whatweb_title: "$.plugins.Title.string[0]"
+        whatweb_server: "$.plugins.HTTPServer.string[0]"
+        powered_by: "$.plugins.X-Powered-By.string[0]"
+limits: {timeout: 1200, memory: 768m, cpus: 1.0, concurrency: 1}

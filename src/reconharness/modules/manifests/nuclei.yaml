@@ -1,0 +1,38 @@
+id: nuclei
+name: Nuclei vulnerability scan (Kali)
+description: Runs community templates for known vulnerabilities, exposures and misconfigurations
+category: vuln
+mode: active           # thousands of crafted requests per site
+egress: targets        # network: only the in-scope sites in this batch
+license: MIT
+homepage: https://github.com/projectdiscovery/nuclei
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: url
+  batch: true
+  batch_size: 100
+  match: '^https?://[^/]+/$'
+# Templates are baked into the image (-ud); -duc: no update check at run time. -ni: no out-of-band
+# interaction server, so nothing about the target is sent to a third party. Denial-of-service,
+# fuzzing, brute-force and intrusive templates are excluded. Informational matches are left out.
+command: ["nuclei", "-l", "{{input_file}}", "-jsonl", "-silent", "-nc", "-duc", "-ni", "-ud", "/opt/nuclei-templates",
+          "-severity", "low,medium,high,critical", "-etags", "dos,fuzz,intrusive,bruteforce",
+          "-rl", "50", "-c", "10", "-timeout", "10", "-retries", "1"]
+produces: [vulnerability]
+output:
+  format: jsonl
+  map:
+    - entity: vulnerability
+      value: {join: ["$.template-id", "$.matched-at"], sep: " @ "}
+      attrs:
+        tool: nuclei
+        severity: "$.info.severity"
+        name: "$.info.name"
+        description: "$.info.description"
+        matcher: "$.matcher-name"
+        tags: "$.info.tags"
+        references: "$.info.reference"
+limits: {timeout: 3600, memory: 2g, cpus: 2.0, concurrency: 1}
