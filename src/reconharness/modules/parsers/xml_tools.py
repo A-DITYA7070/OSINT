@@ -27,6 +27,24 @@ def _host_ref(name: str) -> EntityRef:
     return EntityRef(type="subdomain", value=name)
 
 
+def open_access(scripts: dict[str, str]) -> str | None:
+    """Why a service counts as answering without authentication, from nmap script output (None if it does not)."""
+    refused = ("noauth", "authentication required", "not authorized", "requires authentication", "unauthorized")
+    for script, output in scripts.items():
+        text = (output or "").lower()
+        if not text.strip() or any(r in text for r in refused):
+            continue
+        if script == "ftp-anon" and "anonymous ftp login allowed" in text:
+            return "FTP accepts an anonymous login"
+        if script == "redis-info" and "version" in text:
+            return "Redis answers without a password"
+        if script == "mongodb-info" and "version" in text:
+            return "MongoDB answers without a password"
+        if script == "memcached-info" and ("uptime" in text or "process id" in text):
+            return "memcached answers without a password"
+    return None
+
+
 class NmapXmlParser(Parser):
     """nmap -oX: one `service` entity per open port, linked to the host it was found on."""
 
@@ -55,6 +73,9 @@ class NmapXmlParser(Parser):
                          "service": info.get("name"), "product": info.get("product"),
                          "version": info.get("version"), "extra": info.get("extrainfo"),
                          "tunnel": info.get("tunnel"), "ip": addr, "seen_by": source}
+                opened = open_access({s.get("id", ""): s.get("output", "") for s in port.findall("script")})
+                if opened:
+                    attrs["open_access"] = opened
                 ent = Entity(type="service", value=f"{name}:{attrs['port']}/{attrs['protocol']}",
                              attrs={k: v for k, v in attrs.items() if v not in (None, "")})
                 result.entities.append(ent)

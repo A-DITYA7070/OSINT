@@ -21,6 +21,10 @@ RUN apt-get update \
       nuclei \
       ffuf \
       dirb \
+      git \
+      gitleaks \
+      jq \
+      python3 \
  && apt-get clean \
  && rm -rf /var/lib/apt/lists/*
 
@@ -31,6 +35,50 @@ RUN nuclei -update-templates -ud /opt/nuclei-templates \
  && test -d /opt/nuclei-templates/http \
  && chmod -R a+rX /opt/nuclei-templates \
  && rm -rf /root/.config/nuclei /root/.cache
+
+# Secret scanning. gitleaks reads the history of the target's own public repositories; websecrets.py
+# reads the pages and scripts a site serves. Both hand back redacted results only: the full value of
+# a secret never leaves the container. See the gitleaks and websecrets manifests.
+COPY websecrets.py /opt/reconharness/websecrets.py
+RUN chmod 0555 /opt/reconharness/websecrets.py && gitleaks version && jq --version
+
+# More OSINT and recon tools from the Kali repository. Kept as a layer of its own so that adding a
+# tool does not download the nuclei templates again.
+#   passive: findomain, cloud-enum, trufflehog
+#   light:   fierce, dnsenum, subjack
+#   active:  katana
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      findomain \
+      cloud-enum \
+      trufflehog \
+      fierce \
+      dnsenum \
+      subjack \
+      katana \
+ && apt-get clean \
+ && rm -rf /var/lib/apt/lists/*
+
+# Third batch.
+#   passive: paramspider, s3scanner
+#   light:   massdns
+#   active:  wpscan, sslyze, lbd, parsero
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      wpscan \
+      paramspider \
+      sslyze \
+      s3scanner \
+      massdns \
+      lbd \
+      parsero \
+ && apt-get clean \
+ && rm -rf /var/lib/apt/lists/*
+
+# WPScan's database is baked in, like the nuclei templates, so a scan downloads nothing at run time.
+RUN HOME=/opt/wpscan wpscan --update --no-banner >/dev/null \
+ && test -f /opt/wpscan/.cache/wpscan/db/metadata.json \
+ && chmod -R a+rX /opt/wpscan
 
 # Tools run as an unprivileged user; reconharness adds --read-only, --cap-drop=ALL,
 # no-new-privileges and resource limits, mounts /input read-only and /output read-write.

@@ -1,0 +1,77 @@
+id: sslyze
+name: SSLyze TLS checks (Kali)
+description: Tests port 443 of each host for old protocol versions and known TLS weaknesses
+category: tls
+mode: active           # a few hundred TLS handshakes per host
+egress: targets        # network: only the in-scope hosts in this batch
+license: AGPL-3.0
+homepage: https://github.com/nabla-c0d3/sslyze
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: [domain, subdomain]
+  batch: true
+  batch_size: 50
+# sslyze exits non-zero when a host fails its built-in policy check, which is not an error here.
+command:
+  - sh
+  - -c
+  - >-
+    timeout 1500 sslyze --targets_in="$1" --json_out="$2/sslyze.json" >/dev/null 2>/tmp/err.txt;
+    [ -s "$2/sslyze.json" ] || { tail -n 3 /tmp/err.txt >&2; exit 3; }
+  - sslyze
+  - "{{input_file}}"
+  - "{{output_dir}}"
+produces: [vulnerability]
+output:
+  format: json
+  file: sslyze.json
+  map:
+    - each: "$.server_scan_results[*]"
+      where_not: {"$.scan_result.ssl_2_0_cipher_suites.result.accepted_cipher_suites[0].cipher_suite.name": null}
+      entity: vulnerability
+      value: {join: ["tls-sslv2-enabled", {join: [{join: ["$.server_location.hostname", "$.server_location.port"], sep: ":"}, "tcp"], sep: "/"}], sep: " @ "}
+      attrs: {name: SSL 2.0 is accepted, severity: high, tool: sslyze}
+    - each: "$.server_scan_results[*]"
+      where_not: {"$.scan_result.ssl_3_0_cipher_suites.result.accepted_cipher_suites[0].cipher_suite.name": null}
+      entity: vulnerability
+      value: {join: ["tls-sslv3-enabled", {join: [{join: ["$.server_location.hostname", "$.server_location.port"], sep: ":"}, "tcp"], sep: "/"}], sep: " @ "}
+      attrs: {name: SSL 3.0 is accepted, severity: high, tool: sslyze}
+    - each: "$.server_scan_results[*]"
+      where_not: {"$.scan_result.tls_1_0_cipher_suites.result.accepted_cipher_suites[0].cipher_suite.name": null}
+      entity: vulnerability
+      value: {join: ["tls-1.0-enabled", {join: [{join: ["$.server_location.hostname", "$.server_location.port"], sep: ":"}, "tcp"], sep: "/"}], sep: " @ "}
+      attrs: {name: TLS 1.0 is accepted, severity: medium, tool: sslyze}
+    - each: "$.server_scan_results[*]"
+      where_not: {"$.scan_result.tls_1_1_cipher_suites.result.accepted_cipher_suites[0].cipher_suite.name": null}
+      entity: vulnerability
+      value: {join: ["tls-1.1-enabled", {join: [{join: ["$.server_location.hostname", "$.server_location.port"], sep: ":"}, "tcp"], sep: "/"}], sep: " @ "}
+      attrs: {name: TLS 1.1 is accepted, severity: low, tool: sslyze}
+    - each: "$.server_scan_results[*]"
+      where: {"$.scan_result.heartbleed.result.is_vulnerable_to_heartbleed": true}
+      entity: vulnerability
+      value: {join: ["tls-heartbleed", {join: [{join: ["$.server_location.hostname", "$.server_location.port"], sep: ":"}, "tcp"], sep: "/"}], sep: " @ "}
+      attrs: {name: Vulnerable to Heartbleed (CVE-2014-0160), severity: high, tool: sslyze}
+    - each: "$.server_scan_results[*]"
+      where: {"$.scan_result.openssl_ccs_injection.result.is_vulnerable_to_ccs_injection": true}
+      entity: vulnerability
+      value: {join: ["tls-ccs-injection", {join: [{join: ["$.server_location.hostname", "$.server_location.port"], sep: ":"}, "tcp"], sep: "/"}], sep: " @ "}
+      attrs: {name: Vulnerable to OpenSSL CCS injection (CVE-2014-0224), severity: high, tool: sslyze}
+    - each: "$.server_scan_results[*]"
+      where: {"$.scan_result.robot.result.robot_result": [VULNERABLE_WEAK_ORACLE, VULNERABLE_STRONG_ORACLE]}
+      entity: vulnerability
+      value: {join: ["tls-robot", {join: [{join: ["$.server_location.hostname", "$.server_location.port"], sep: ":"}, "tcp"], sep: "/"}], sep: " @ "}
+      attrs: {name: Vulnerable to the ROBOT attack, severity: medium, tool: sslyze}
+    - each: "$.server_scan_results[*]"
+      where: {"$.scan_result.tls_compression.result.supports_compression": true}
+      entity: vulnerability
+      value: {join: ["tls-compression", {join: [{join: ["$.server_location.hostname", "$.server_location.port"], sep: ":"}, "tcp"], sep: "/"}], sep: " @ "}
+      attrs: {name: TLS compression is on (CRIME), severity: low, tool: sslyze}
+    - each: "$.server_scan_results[*]"
+      where: {"$.scan_result.session_renegotiation.result.supports_secure_renegotiation": false}
+      entity: vulnerability
+      value: {join: ["tls-insecure-renegotiation", {join: [{join: ["$.server_location.hostname", "$.server_location.port"], sep: ":"}, "tcp"], sep: "/"}], sep: " @ "}
+      attrs: {name: Secure renegotiation is not supported, severity: medium, tool: sslyze}
+limits: {timeout: 1800, memory: 768m, cpus: 1.0, concurrency: 1}

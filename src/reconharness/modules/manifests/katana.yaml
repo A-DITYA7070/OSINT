@@ -1,0 +1,33 @@
+id: katana
+name: Katana crawler (Kali)
+description: Follows links and script references two levels deep on each site to list its pages, files and API paths
+category: content
+mode: active           # many requests per site: up to 20 a second for at most 5 minutes
+egress: targets        # network: only the in-scope hosts in this batch
+license: MIT
+homepage: https://github.com/projectdiscovery/katana
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: url
+  batch: true
+  batch_size: 50
+  match: '^https?://[^/]+/$'     # start from the root of each site
+# -fs fqdn: stay on the host it started from, so a link never pulls the crawl onto another host.
+# -or -ob: leave request and response bodies out of the result. -duc: no update check at run time.
+command: ["katana", "-list", "{{input_file}}", "-d", "2", "-fs", "fqdn", "-jsonl", "-silent", "-duc", "-or", "-ob",
+          "-rl", "20", "-c", "5", "-p", "2", "-ct", "5m", "-timeout", "10", "-o", "{{output_dir}}/katana.jsonl"]
+produces: [url]
+output:
+  format: jsonl
+  file: katana.jsonl
+  map:
+    - entity: url
+      value: "$.request.endpoint"
+      attrs:
+        status: "$.response.status_code"
+        linked_from: "$.request.source"
+        found_by: katana
+limits: {timeout: 900, memory: 768m, cpus: 1.0, concurrency: 1}

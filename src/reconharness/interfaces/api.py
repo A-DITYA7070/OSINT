@@ -2,8 +2,11 @@
 
 Security model, enforced here in code:
   * Listens on 127.0.0.1 unless the operator chooses otherwise.
-  * Every /api call needs a session cookie, issued in exchange for the sign-in code that
-    `reconharness serve` prints. The code and the cookie are random and die with the process.
+  * Every /api call needs a signed-in user. Sign-in is username and password; the session is
+    a random cookie whose hash is stored in the database (see core/auth.py for the rules).
+  * Roles are checked on the server for every call: viewers read, testers also start and cancel
+    scans, admins also manage users. Hiding a button in the page is never the control.
+  * Sign-in attempts are limited per client address, and accounts lock after repeated failures.
   * State-changing calls also need a custom header and a same-origin Origin, so another web
     page open in the same browser cannot start or cancel a scan.
   * Host header is checked (DNS rebinding), and a strict Content-Security-Policy is sent.
@@ -11,16 +14,15 @@ Security model, enforced here in code:
     the page writes it with textContent, never as HTML. Reports open in a sandboxed context.
   * The policy gate is the engine's: authorisation and the active-scanning switch are checked
     again on the server, whatever the page sends.
-There is one operator and no roles: anyone holding the session can do everything.
+The CLI and the MCP server do not sign in: they run as the operating-system user on the
+machine that holds the database credentials, and the audit log records them that way.
 """
 
 from __future__ import annotations
 
 import asyncio
-import hmac
 import ipaddress
 import re
-import secrets
 import time
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -28,13 +30,14 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from reconharness import __version__
+from reconharness.core.auth import AuthError, Role, User
 from reconharness.core.bus import Event
 from reconharness.core.policy import PolicyDenied
 from reconharness.interfaces.bootstrap import App, build_app
@@ -49,6 +52,8 @@ ACTIVE_PLAYBOOK = "active-domain"
 _SCAN_ID = re.compile(r"^scan_[0-9a-f]{12}$")
 _EVIDENCE_ID = re.compile(r"^ev_[0-9a-f]{12}$")
 MAX_EVENTS = 400
+_USERNAME = re.compile(r"^[a-z0-9][a-z0-9._-]{2,31}$")
+LOGIN_WINDOW, LOGIN_MAX = 60.0, 10  # sign-in attempts per client address per minute
 
 SECURITY_HEADERS = {
     "Content-Security-Policy": ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
@@ -71,6 +76,47 @@ class ScanRequest(BaseModel):
     exclude: list[str] = Field(default_factory=list, max_length=200)
 
 
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class PasswordChange(BaseModel):
+    current: str = Field(min_length=1, max_length=256)
+    new: str = Field(min_length=1, max_length=256)
+
+
+class NewUser(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+    role: Role = Role.TESTER
+
+
+class UserChange(BaseModel):
+    role: Role | None = None
+    disabled: bool | None = None
+    password: str | None = Field(default=None, min_length=1, max_length=256)
+
+
+def current_user(request: Request) -> User:
+    user: User | None = getattr(request.state, "user", None)
+    if user is None:
+        raise HTTPException(401, "Sign in first.")
+    return user
+
+
+def scan_user(user: User = Depends(current_user)) -> User:  # noqa: B008
+    if not user.role.can_scan:
+        raise HTTPException(403, "Your role can view results but not start or stop scans.")
+    return user
+
+
+def admin_user(user: User = Depends(current_user)) -> User:  # noqa: B008
+    if not user.role.can_manage_users:
+        raise HTTPException(403, "Only an admin can manage users.")
+    return user
+
+
 def _is_loopback(host: str) -> bool:
     if host == "localhost":
         return True
@@ -80,10 +126,9 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
-def create_api(app: App | None = None, *, login_code: str | None = None, host: str = "127.0.0.1") -> FastAPI:
+def create_api(app: App | None = None, *, host: str = "127.0.0.1") -> FastAPI:
     core = app or build_app(interface="ui")
-    code = login_code or secrets.token_urlsafe(32)
-    session = secrets.token_urlsafe(32)
+    attempts: dict[str, deque[float]] = defaultdict(deque)
     tasks: dict[str, asyncio.Task[Any]] = {}
     events: dict[str, deque[dict[str, Any]]] = defaultdict(lambda: deque(maxlen=MAX_EVENTS))
     counters: dict[str, int] = defaultdict(int)
@@ -106,7 +151,6 @@ def create_api(app: App | None = None, *, login_code: str | None = None, host: s
 
     api = FastAPI(title="reconharness", version=__version__, docs_url=None, redoc_url=None, openapi_url=None,
                   lifespan=lifespan)
-    api.state.login_code = code
     api.state.core = core
     api.state.tasks = tasks
     allowed = ["127.0.0.1", "localhost", "[::1]", "testserver"] if _is_loopback(host) else ["*"]
@@ -115,34 +159,66 @@ def create_api(app: App | None = None, *, login_code: str | None = None, host: s
     @api.middleware("http")
     async def guard(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
         path = request.url.path
-        if path.startswith("/api/"):
-            if not hmac.compare_digest(request.cookies.get(COOKIE, ""), session):
-                return JSONResponse({"error": "Sign in with the link printed by 'reconharness serve'."}, 401)
-            if request.method not in ("GET", "HEAD"):
-                origin = request.headers.get("origin")
-                own = f"{request.url.scheme}://{request.headers.get('host', '')}"
-                if request.headers.get(CSRF_HEADER) != "1" or (origin is not None and origin != own):
-                    return JSONResponse({"error": "Request did not come from the reconharness page."}, 403)
+        guarded = path.startswith(("/api/", "/auth/"))
+        if guarded and request.method not in ("GET", "HEAD"):
+            origin = request.headers.get("origin")
+            own = f"{request.url.scheme}://{request.headers.get('host', '')}"
+            if request.headers.get(CSRF_HEADER) != "1" or (origin is not None and origin != own):
+                return JSONResponse({"error": "Request did not come from the reconharness page."}, 403)
+        if path.startswith("/api/") or path in ("/", "/auth/logout"):
+            request.state.user = core.auth.resolve(request.cookies.get(COOKIE))
+            if request.state.user is None and path.startswith("/api/"):
+                return JSONResponse({"error": "Sign in to continue."}, 401)
         response = await call_next(request)
         for k, v in SECURITY_HEADERS.items():
             response.headers.setdefault(k, v)
-        if path.startswith("/api/"):
+        if guarded:
             response.headers.setdefault("Cache-Control", "no-store")
         elif path.startswith("/static/"):
             response.headers["Cache-Control"] = "no-cache"  # always revalidate, so an upgrade is picked up
         return response
 
     # sign-in and static page ---------------------------------------------------
+    def client_of(request: Request) -> str:
+        return request.client.host if request.client else "unknown"
+
     @api.get("/login")
-    async def login(code: str = "") -> Response:
-        if not hmac.compare_digest(code, api.state.login_code):
-            return JSONResponse({"error": "That sign-in link is not valid for this run."}, 401)
-        resp = RedirectResponse("/", status_code=303)
-        resp.set_cookie(COOKIE, session, httponly=True, samesite="strict", path="/")
+    async def login_page() -> Response:
+        return FileResponse(WEB_DIR / "login.html", headers={"Cache-Control": "no-store"})
+
+    @api.post("/auth/login")
+    async def login(body: LoginRequest, request: Request) -> Response:
+        client = client_of(request)
+        recent = attempts[client]
+        now = time.monotonic()
+        while recent and now - recent[0] > LOGIN_WINDOW:
+            recent.popleft()
+        if len(recent) >= LOGIN_MAX:
+            return JSONResponse({"error": "Too many sign-in attempts. Wait a minute and try again."}, 429)
+        recent.append(now)
+        try:
+            # scrypt is slow on purpose; keep it off the event loop so running scans are not held up
+            user, token = await asyncio.to_thread(core.auth.login, body.username, body.password, source=client)
+        except AuthError as exc:
+            return JSONResponse({"error": str(exc)}, 401)
+        resp = JSONResponse({"username": user.username, "role": user.role.value})
+        resp.set_cookie(COOKIE, token, httponly=True, samesite="strict", path="/",
+                        secure=request.url.scheme == "https", max_age=12 * 3600)
+        return resp
+
+    @api.post("/auth/logout")
+    async def logout(request: Request) -> Response:
+        user: User | None = getattr(request.state, "user", None)
+        if user is not None:
+            core.auth.logout(request.cookies.get(COOKIE), by=user.username)
+        resp = JSONResponse({"ok": True})
+        resp.delete_cookie(COOKIE, path="/")
         return resp
 
     @api.get("/")
-    async def index() -> Response:
+    async def index(request: Request) -> Response:
+        if getattr(request.state, "user", None) is None:
+            return RedirectResponse("/login", status_code=303)
         return FileResponse(WEB_DIR / "index.html", headers={"Cache-Control": "no-store"})
 
     api.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
@@ -164,6 +240,7 @@ def create_api(app: App | None = None, *, login_code: str | None = None, host: s
             status = "interrupted"  # started by another process, or that process stopped before it finished
         return {"id": scan.id, "target": scan.target, "playbook": scan.playbook, "mode": scan.max_mode.value,
                 "status": status, "running": here, "created": scan.created.isoformat(),
+                "created_by": scan.created_by,
                 "finished": scan.finished.isoformat() if scan.finished else None, "error": scan.error,
                 "scope_domains": scan.scope_domains, "scope_cidrs": scan.scope_cidrs,
                 "counts": core.store.counts(scan.id), "findings": dict(sev)}
@@ -189,8 +266,11 @@ def create_api(app: App | None = None, *, login_code: str | None = None, host: s
 
     # API -----------------------------------------------------------------------
     @api.get("/api/meta")
-    async def meta() -> dict[str, Any]:
-        return {"version": __version__, "actor": core.audit.actor,
+    async def meta(user: User = Depends(current_user)) -> dict[str, Any]:  # noqa: B008
+        return {"version": __version__, "user": {"username": user.username, "role": user.role.value,
+                                                 "can_scan": user.role.can_scan,
+                                                 "can_manage_users": user.role.can_manage_users},
+                "database": core.store.backend,
                 "allow_active": core.settings.allow_active and ACTIVE_PLAYBOOK in core.playbooks,
                 "egress": core.settings.egress, "egress_allow_private": core.settings.egress_allow_private,
                 "levels": {k: core.playbooks[v].description for k, v in LEVELS.items() if v in core.playbooks},
@@ -203,14 +283,14 @@ def create_api(app: App | None = None, *, login_code: str | None = None, host: s
         return {"scans": [scan_row(s) for s in core.store.list_scans(max(1, min(limit, 200)))]}
 
     @api.post("/api/scans", status_code=201)
-    async def start_scan(body: ScanRequest) -> dict[str, Any]:
+    async def start_scan(body: ScanRequest, user: User = Depends(scan_user)) -> dict[str, Any]:  # noqa: B008
         playbook = ACTIVE_PLAYBOOK if body.active else LEVELS[body.level]
         try:
             exclude = [normalize_hostname(h) for h in body.exclude if h.strip()]
             cidrs = [normalize_cidr(c) for c in body.cidrs if c.strip()]
             scan = core.engine.create_scan(
                 body.target, playbook, extra_domains=[d for d in body.extra_scope if d.strip()], cidrs=cidrs,
-                attested_authorized=body.authorized, active_opt_in=body.active)
+                attested_authorized=body.authorized, active_opt_in=body.active, actor=user.username)
         except PolicyDenied as exc:
             raise HTTPException(403, str(exc)) from exc
         except (InvalidEntity, ValueError) as exc:
@@ -241,9 +321,9 @@ def create_api(app: App | None = None, *, login_code: str | None = None, host: s
                 "live": core.engine.live_state(scan_id)}
 
     @api.post("/api/scans/{scan_id}/cancel")
-    async def cancel_scan(scan_id: str) -> dict[str, Any]:
+    async def cancel_scan(scan_id: str, user: User = Depends(scan_user)) -> dict[str, Any]:  # noqa: B008
         need_scan(scan_id)
-        return {"cancelled": await core.engine.cancel(scan_id)}
+        return {"cancelled": await core.engine.cancel(scan_id, actor=user.username)}
 
     @api.get("/api/scans/{scan_id}/entities")
     async def entities(scan_id: str, type: str | None = None, scope: str | None = None, q: str = "",
@@ -281,7 +361,8 @@ def create_api(app: App | None = None, *, login_code: str | None = None, host: s
                              for ev in core.store.evidence(scan_id)]}
 
     @api.get("/api/scans/{scan_id}/evidence/{evidence_id}")
-    async def evidence_text(scan_id: str, evidence_id: str, max_chars: int = 40000) -> dict[str, Any]:
+    async def evidence_text(scan_id: str, evidence_id: str, max_chars: int = 40000,
+                            user: User = Depends(current_user)) -> dict[str, Any]:  # noqa: B008
         need_scan(scan_id)
         ev = core.store.get_evidence(evidence_id) if _EVIDENCE_ID.match(evidence_id) else None
         if ev is None or ev.scan_id != scan_id:
@@ -293,13 +374,14 @@ def create_api(app: App | None = None, *, login_code: str | None = None, host: s
             max_chars = max(1, min(max_chars, 200000))
             text = core.evidence.read(ev, max_bytes=max_chars * 4).decode(errors="replace")
             out.update(text=text[:max_chars], truncated=len(text) > max_chars or ev.size > max_chars * 4)
-        core.audit.record("evidence.read", scan_id, evidence_id=ev.id, integrity=integrity)
+        core.audit.record("evidence.read", scan_id, actor=user.username, evidence_id=ev.id, integrity=integrity)
         return out
 
     @api.get("/api/scans/{scan_id}/report.{fmt}")
-    async def report(scan_id: str, fmt: Literal["html", "md", "json"]) -> Response:
+    async def report(scan_id: str, fmt: Literal["html", "md", "json"],
+                     user: User = Depends(current_user)) -> Response:  # noqa: B008
         scan = need_scan(scan_id)
-        data = await core.engine.report(scan_id, fmt)
+        data = await core.engine.report(scan_id, fmt, actor=user.username)
         name = f"reconharness-{scan.target}-{scan.id}.{fmt}"
         if fmt == "html":
             return Response(data, media_type="text/html; charset=utf-8",
@@ -317,6 +399,51 @@ def create_api(app: App | None = None, *, login_code: str | None = None, host: s
             out["chain"] = core.audit.verify().model_dump()
         return out
 
+    # account and users ---------------------------------------------------------
+    def fail(exc: AuthError) -> HTTPException:
+        return HTTPException(400, str(exc))
+
+    @api.post("/api/me/password")
+    async def change_password(body: PasswordChange, user: User = Depends(current_user)) -> Response:  # noqa: B008
+        try:
+            await asyncio.to_thread(core.auth.change_own_password, user, body.current, body.new)
+        except AuthError as exc:
+            raise fail(exc) from exc
+        resp = JSONResponse({"ok": True})  # every session of this user has ended, this one included
+        resp.delete_cookie(COOKIE, path="/")
+        return resp
+
+    @api.get("/api/users")
+    async def list_users(_: User = Depends(admin_user)) -> dict[str, Any]:  # noqa: B008
+        return {"users": [u.public() for u in core.store.list_users()]}
+
+    @api.post("/api/users", status_code=201)
+    async def add_user(body: NewUser, admin: User = Depends(admin_user)) -> dict[str, Any]:  # noqa: B008
+        try:
+            created = await asyncio.to_thread(core.auth.create_user, body.username, body.password, body.role,
+                                              by=admin.username)
+        except AuthError as exc:
+            raise fail(exc) from exc
+        return created.public()
+
+    @api.patch("/api/users/{username}")
+    async def change_user(username: str, body: UserChange,
+                          admin: User = Depends(admin_user)) -> dict[str, Any]:  # noqa: B008
+        if not _USERNAME.match(username) or core.store.get_user(username) is None:
+            raise HTTPException(404, "No user with that name.")
+        if username == admin.username and (body.disabled or (body.role is not None and body.role != admin.role)):
+            raise HTTPException(400, "You cannot disable yourself or change your own role.")
+        try:
+            if body.role is not None and body.role != core.store.get_user(username).role:  # type: ignore[union-attr]
+                core.auth.set_role(username, body.role, by=admin.username)
+            if body.disabled is not None:
+                core.auth.set_disabled(username, body.disabled, by=admin.username)
+            if body.password is not None:
+                await asyncio.to_thread(core.auth.set_password, username, body.password, by=admin.username)
+        except AuthError as exc:
+            raise fail(exc) from exc
+        return core.store.get_user(username).public()  # type: ignore[union-attr]
+
     return api
 
 
@@ -328,16 +455,18 @@ def run_server(host: str | None, port: int | None, open_browser: bool, say: Call
     port = port or core.settings.ui_port
     api = create_api(core, host=host)
     shown = "127.0.0.1" if host in ("0.0.0.0", "::") else host  # noqa: S104 - comparing, not binding
-    link = f"http://{shown}:{port}/login?code={api.state.login_code}"
-    say(f"reconharness UI: {link}")
-    say("The link signs this browser in and stops working when the server stops. Press Ctrl+C to stop.")
+    link = f"http://{shown}:{port}/"
+    say(f"reconharness UI: {link}  (database: {core.store.backend} at {core.store.location})")
+    if not core.auth.has_users():
+        say("No user accounts exist yet. Create the first admin in another terminal, then sign in:")
+        say("  reconharness user add <name> --role admin")
+    say("Sign in with your username and password. Press Ctrl+C to stop.")
     if not _is_loopback(host):
-        say("Warning: listening beyond this machine. Traffic is not encrypted and there is one shared session; "
-            "put it behind a VPN or a TLS proxy.")
+        say("Warning: listening beyond this machine. Traffic is not encrypted, so passwords and session cookies "
+            "can be read on the network; put it behind a VPN or a TLS proxy.")
     if open_browser:
         import threading
         import webbrowser
 
         threading.Timer(1.0, webbrowser.open, args=(link,)).start()
-    # no access log: it would write the sign-in code to the terminal history on every request
     uvicorn.run(api, host=host, port=port, log_level="warning", access_log=False)

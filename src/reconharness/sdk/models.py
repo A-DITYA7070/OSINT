@@ -162,6 +162,7 @@ class Scan(BaseModel):
     created: datetime = Field(default_factory=utcnow)
     finished: datetime | None = None
     error: str | None = None
+    created_by: str | None = None  # who started it: a signed-in user, or the OS user for CLI and MCP
 
 
 class JobStatus(StrEnum):

@@ -1,0 +1,35 @@
+id: lbd
+name: lbd load balancing detector (Kali)
+description: Tells whether a site sits behind DNS or HTTP load balancing, which means several servers answer for one name
+category: http
+mode: active           # about 50 requests per site
+egress: targets        # network: only the site it was given
+license: GPL-2.0
+homepage: https://github.com/craig/ge.mine.nu
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: url
+  match: '^https?://[^/]+/$'     # one check per live site
+# lbd takes a host name: the scheme, port and path are cut from the URL inside the script.
+# The URL is passed as an argument ($1) and never becomes part of the script text.
+command:
+  - sh
+  - -c
+  - >-
+    h="${1#*://}"; h="${h%%/*}"; h="${h%%:*}";
+    timeout 240 lbd "$h" 2>&1; exit 0
+  - lbd
+  - "{{target}}"
+produces: [subdomain]
+output:
+  format: regex
+  map:
+    - pattern: '^(?P<host>[A-Za-z0-9.-]+) does Load-balancing\. Found via Methods:[ \t]*(?P<methods>[^\r\n]+?)[ \t]*$'
+      entity: subdomain
+      value: "$.host"
+      attrs:
+        load_balancing: "$.methods"
+limits: {timeout: 300, memory: 256m, cpus: 0.5, concurrency: 2}

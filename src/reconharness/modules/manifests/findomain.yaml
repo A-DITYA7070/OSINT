@@ -1,0 +1,23 @@
+id: findomain
+name: Findomain (Kali)
+description: Passive subdomain discovery from certificate logs and public datasets
+category: subdomain
+mode: passive
+egress: internet       # network: third-party data sources
+license: GPL-3.0
+homepage: https://github.com/Findomain/Findomain
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: domain
+command: ["findomain", "-t", "{{target}}", "-q"]
+produces: [subdomain]
+output:
+  format: lines
+  map:
+    - entity: subdomain
+      value: "$.line"
+      attrs: {seen_by: findomain}
+limits: {timeout: 300, memory: 256m, cpus: 0.5, concurrency: 2}

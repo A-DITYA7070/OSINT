@@ -14,15 +14,34 @@ from rich.table import Table
 from rich.text import Text
 
 from reconharness import __version__
+from reconharness.core.auth import AuthError, Role
 from reconharness.core.bus import Event, Events
+from reconharness.core.config import Settings
 from reconharness.core.manifest_collector import ManifestCollector
 from reconharness.core.policy import PolicyDenied
-from reconharness.interfaces.bootstrap import build_app
+from reconharness.interfaces.bootstrap import App, build_app
 from reconharness.sdk import InvalidEntity, Severity
 
 app = typer.Typer(no_args_is_help=True, help="reconharness: modular OSINT recon")
+db_app = typer.Typer(no_args_is_help=True, help="Database: local PostgreSQL, status, and moving data from SQLite.")
+user_app = typer.Typer(no_args_is_help=True, help="User accounts for the web UI.")
+app.add_typer(db_app, name="db")
+app.add_typer(user_app, name="user")
 ACTIVE_PLAYBOOK = "active-domain"
 console = Console()
+
+
+def _app(interface: str = "cli") -> App:
+    """Build the application, turning 'database unreachable' into one clear line."""
+    try:
+        return build_app(interface=interface)
+    except Exception as exc:
+        if type(exc).__module__.startswith("psycopg"):
+            first = (str(exc).strip().splitlines() or [repr(exc)])[0]
+            console.print(f"[red]Cannot reach the database:[/] {first}", highlight=False)
+            console.print("If it is the local server, start it with: reconharness db up")
+            raise typer.Exit(1) from exc
+        raise
 
 
 def _setup_logging(verbose: bool) -> None:
@@ -52,7 +71,7 @@ def scan(
 ) -> None:
     """Run a scan and write reports."""
     _setup_logging(verbose)
-    a = build_app()
+    a = _app()
     pb_id = playbook or (ACTIVE_PLAYBOOK if active else a.settings.default_playbook)
     pb = a.playbooks.get(pb_id)
     if pb is None:
@@ -121,7 +140,7 @@ def scan(
 @app.command()
 def modules() -> None:
     """List modules and whether their tools are ready."""
-    a = build_app()
+    a = _app()
 
     async def health() -> list[tuple[str, str, str, str, str]]:
         rows = []
@@ -149,7 +168,7 @@ def modules() -> None:
 @app.command()
 def playbooks() -> None:
     """List playbooks."""
-    a = build_app()
+    a = _app()
     t = Table("id", "max mode", "depth", "job budget", "description")
     for pb in a.playbooks.values():
         t.add_row(pb.id, pb.max_mode.value, str(pb.max_depth), str(pb.job_budget), pb.description)
@@ -164,7 +183,7 @@ def pull(
     """Pull or build the Docker images for all enabled tool modules (builds the Kali image locally)."""
     from reconharness.modules import DOCKER_DIR
 
-    a = build_app()
+    a = _app()
     images: dict[str, str | None] = {}
     if a.settings.egress == "enforce":
         images[a.settings.egress_image] = "egress"  # the guard every tool container runs behind
@@ -195,7 +214,7 @@ def pull(
 @app.command()
 def scans(limit: int = 20) -> None:
     """List recent scans."""
-    a = build_app()
+    a = _app()
     t = Table("id", "target", "playbook", "status", "created", "entities", "findings")
     for s in a.store.list_scans(limit):
         t.add_row(s.id, s.target, s.playbook, s.status.value, f"{s.created:%Y-%m-%d %H:%M}",
@@ -206,7 +225,7 @@ def scans(limit: int = 20) -> None:
 @app.command()
 def findings(scan_id: str, min_severity: Severity = Severity.INFO) -> None:
     """Show findings for a scan."""
-    a = build_app()
+    a = _app()
     for f in a.store.findings(scan_id, min_severity):
         console.print(f"[bold]{f.severity.value.upper():8}[/] {f.title}\n         [dim]{f.description}[/]")
 
@@ -214,7 +233,7 @@ def findings(scan_id: str, min_severity: Severity = Severity.INFO) -> None:
 @app.command()
 def report(scan_id: str, fmt: str = "md", out: Path | None = None) -> None:
     """(Re)generate a report for a finished scan."""
-    a = build_app()
+    a = _app()
     data = asyncio.run(a.engine.report(scan_id, fmt))
     if out:
         out.write_bytes(data)
@@ -229,7 +248,7 @@ def evidence(
     verify: Annotated[bool, typer.Option("--verify", help="Re-hash every file and compare with the record")] = False,
 ) -> None:
     """List the raw tool output kept for a scan; --verify checks nothing was changed or lost."""
-    a = build_app()
+    a = _app()
     items = a.store.evidence(scan_id)
     if not items:
         console.print("No evidence recorded for that scan.")
@@ -258,7 +277,7 @@ def audit(
     verify: Annotated[bool, typer.Option("--verify", help="Check the hash chain of the whole log")] = False,
 ) -> None:
     """Show the audit log: who ran what, on which target, and when."""
-    a = build_app()
+    a = _app()
     t = Table("#", "time (UTC)", "actor", "via", "action", "scan", "detail")
     for e in a.audit.entries(scan, limit):
         detail = json.dumps(e.detail, sort_keys=True)
@@ -281,10 +300,154 @@ def serve(
     port: Annotated[int | None, typer.Option("--port", help="Port to listen on (default 8765)")] = None,
     open_browser: Annotated[bool, typer.Option("--open/--no-open", help="Open the UI in your browser")] = True,
 ) -> None:
-    """Start the web UI. It prints a sign-in link that is valid for this run only."""
+    """Start the web UI. Sign in with a user account (create the first one with 'reconharness user add')."""
     from reconharness.interfaces.api import run_server
 
     run_server(host, port, open_browser, lambda msg: console.print(msg, soft_wrap=True, highlight=False, markup=False))
+
+
+# database -------------------------------------------------------------------
+def _plain(msg: str) -> None:
+    console.print(msg, highlight=False, markup=False, soft_wrap=True)
+
+
+@db_app.command("up")
+def db_up(port: Annotated[int | None, typer.Option("--port", help="Local port for PostgreSQL")] = None) -> None:
+    """Start the local PostgreSQL server (a Docker container) and switch reconharness to it."""
+    from reconharness.interfaces import dbadmin
+
+    settings = Settings.load()
+    try:
+        url = dbadmin.pg_up(settings, _plain, port or dbadmin.PG_PORT)
+    except dbadmin.DbAdminError as exc:
+        console.print(f"[red]{exc}[/]", highlight=False)
+        raise typer.Exit(1) from exc
+    a = _app()
+    _plain(f"PostgreSQL is ready at {a.store.location} (schema version {a.store.schema_version()}).")
+    _plain(f"config.yaml now has database_url: {url}")
+    old = settings.db_path
+    if old.is_file() and not any(a.store.table_counts().values()):
+        _plain(f"Existing SQLite data found at {old}. Copy it across with: reconharness db migrate-sqlite")
+
+
+@db_app.command("stop")
+def db_stop() -> None:
+    """Stop the local PostgreSQL container. The data stays in its Docker volume."""
+    from reconharness.interfaces import dbadmin
+
+    ok = dbadmin.pg_stop(Settings.load())
+    console.print("Stopped." if ok else "[yellow]No running local PostgreSQL container.[/]")
+
+
+@db_app.command("status")
+def db_status() -> None:
+    """Show which database is in use, its schema version and how much it holds."""
+    a = _app()
+    console.print(f"Backend: [bold]{a.store.backend}[/] at {a.store.location}", highlight=False)
+    console.print(f"Schema version: {a.store.schema_version()}")
+    t = Table("table", "rows")
+    for name, n in a.store.table_counts().items():
+        t.add_row(name, str(n))
+    console.print(t)
+    check = a.audit.verify()
+    console.print(f"Audit chain: [green]intact[/], {check.entries} entries." if check.ok
+                  else f"Audit chain: [red]broken at entry {check.bad_seq}[/] ({check.reason}).")
+
+
+@db_app.command("migrate-sqlite")
+def db_migrate_sqlite(
+    source: Annotated[Path | None, typer.Option("--from", help="SQLite file to copy (default: the one in the "
+                                                               "reconharness home folder)")] = None,
+) -> None:
+    """Copy all data from the SQLite file into the configured PostgreSQL database.
+
+    The PostgreSQL database must be empty. The SQLite file is read, never changed, and stays as a backup.
+    """
+    from reconharness.interfaces import dbadmin
+
+    a = _app()
+    src = source or a.settings.db_path
+    try:
+        got = dbadmin.migrate_sqlite(src, a.store, _plain)
+    except dbadmin.DbAdminError as exc:
+        console.print(f"[red]{exc}[/]", highlight=False)
+        raise typer.Exit(1) from exc
+    a.audit.record("db.migrated", source=str(src), rows=got)
+    t = Table("table", "rows copied")
+    for name, n in got.items():
+        t.add_row(name, str(n))
+    console.print(t)
+    check = a.audit.verify()
+    console.print(f"[green]Copy verified:[/] row counts match and the audit chain is intact "
+                  f"({check.entries} entries).")
+    _plain(f"The SQLite file is unchanged and no longer used: {src}")
+
+
+# users ----------------------------------------------------------------------
+def _new_password() -> str:
+    return str(typer.prompt("Password (at least 12 characters)", hide_input=True, confirmation_prompt=True))
+
+
+def _auth_call(fn, *args, **kw):  # type: ignore[no-untyped-def]  # noqa: ANN001, ANN002, ANN003, ANN202
+    try:
+        return fn(*args, **kw)
+    except AuthError as exc:
+        console.print(f"[red]{exc}[/]", highlight=False)
+        raise typer.Exit(1) from exc
+
+
+@user_app.command("add")
+def user_add(
+    username: str,
+    role: Annotated[Role, typer.Option("--role", help="admin, tester or viewer")] = Role.TESTER,
+) -> None:
+    """Create a user. You are asked for the password; it is not shown and not stored in clear text."""
+    a = _app()
+    u = _auth_call(a.auth.create_user, username, _new_password(), role, by=a.audit.actor)
+    console.print(f"Created [bold]{u.username}[/] with role {u.role.value}.", highlight=False)
+
+
+@user_app.command("list")
+def user_list() -> None:
+    """List users."""
+    a = _app()
+    t = Table("username", "role", "state", "last sign-in (UTC)")
+    for u in a.store.list_users():
+        state = "disabled" if u.disabled else "locked" if u.public()["locked"] else "active"
+        t.add_row(Text(u.username), u.role.value, state, f"{u.last_login:%Y-%m-%d %H:%M}" if u.last_login else "-")
+    console.print(t)
+
+
+@user_app.command("passwd")
+def user_passwd(username: str) -> None:
+    """Set a new password for a user and sign them out everywhere."""
+    a = _app()
+    _auth_call(a.auth.set_password, username, _new_password(), by=a.audit.actor)
+    console.print("Password changed.")
+
+
+@user_app.command("role")
+def user_role(username: str, role: Role) -> None:
+    """Change a user's role (admin, tester or viewer)."""
+    a = _app()
+    u = _auth_call(a.auth.set_role, username, role, by=a.audit.actor)
+    console.print(f"{u.username} is now {u.role.value}.", highlight=False)
+
+
+@user_app.command("disable")
+def user_disable(username: str) -> None:
+    """Block a user from signing in and end their sessions."""
+    a = _app()
+    _auth_call(a.auth.set_disabled, username, True, by=a.audit.actor)
+    console.print("Disabled.")
+
+
+@user_app.command("enable")
+def user_enable(username: str) -> None:
+    """Let a disabled or locked user sign in again."""
+    a = _app()
+    _auth_call(a.auth.set_disabled, username, False, by=a.audit.actor)
+    console.print("Enabled.")
 
 
 @app.command()

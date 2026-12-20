@@ -96,11 +96,11 @@ def test_parsers():
 
 def test_builtin_manifests_valid():
     reg = Registry()
-    assert reg.load_manifest_dir(MANIFEST_DIR) == 17
+    assert reg.load_manifest_dir(MANIFEST_DIR) == 33
     assert not reg.errors
     expected = {"subfinder", "dnsx", "httpx", "amass", "theharvester", "dnsrecon", "assetfinder", "wafw00f",
                 "whois", "sublist3r", "dnstwist", "whatweb", "nmap", "sslscan", "nikto", "nuclei",
-                "ffuf"}
+                "ffuf", "gitleaks", "websecrets"}
     assert expected <= set(reg.collectors)
     assert reg.collectors["dnsx"].consumes == {"domain", "subdomain"}
 
@@ -225,9 +225,9 @@ async def test_runner_output_dir_with_binary(tmp_path):
 
 def test_duplicate_manifest_id_is_recorded_not_fatal():
     reg = Registry()
-    assert reg.load_manifest_dir(MANIFEST_DIR) == 17
+    assert reg.load_manifest_dir(MANIFEST_DIR) == 33
     assert reg.load_manifest_dir(MANIFEST_DIR) == 0  # same ids again: skipped, app still starts
-    assert len(reg.errors) == 17 and all("duplicate" in e for e in reg.errors.values())
+    assert len(reg.errors) == 33 and all("duplicate" in e for e in reg.errors.values())
 
 
 def test_docker_argv_keeps_secret_values_off_the_command_line():
@@ -268,10 +268,12 @@ async def test_runner_removes_container_on_timeout_and_cancel():
 
 
 def test_graph_neighbors_uses_relations_of(tmp_path):
-    from reconharness.core.store import ScanGraph, SQLiteStore
+    from conftest import make_store
+
+    from reconharness.core.store import ScanGraph
     from reconharness.sdk import EntityRef, Relation
 
-    store = SQLiteStore(tmp_path / "n.db")
+    store = make_store(tmp_path, "n.db")
     for t, v in [("subdomain", "a.example.com"), ("ip", "1.2.3.4"), ("subdomain", "b.example.com")]:
         store.upsert_entity(Entity(scan_id="s", type=t, value=v), "t")
     a, ip, b = (EntityRef(type="subdomain", value="a.example.com"), EntityRef(type="ip", value="1.2.3.4"),

@@ -11,6 +11,7 @@ from conftest import FakeDnsx, FakeHttpx, FakeSubfinder, make_engine
 from fastapi.testclient import TestClient
 
 from reconharness.core.audit import AuditLog
+from reconharness.core.auth import AuthService, Role
 from reconharness.core.bus import EventBus
 from reconharness.core.config import Settings
 from reconharness.core.manifest_collector import ManifestCollector
@@ -344,14 +345,22 @@ def _ui(tmp_path, collectors=None, **settings):  # noqa: ANN001, ANN003
     eng.allow_active = cfg.allow_active
     eng.audit = AuditLog(eng.store, actor="tester@lab", interface="ui")
     bus: EventBus = eng.bus
-    core = App(cfg, eng.registry, eng.store, eng.runner, PLAYBOOKS, eng, bus, eng.evidence, eng.audit)  # type: ignore[arg-type]
-    return create_api(core, login_code="letmein"), eng
+    auth = AuthService(eng.store, eng.audit)
+    core = App(cfg, eng.registry, eng.store, eng.runner, PLAYBOOKS, eng, bus, eng.evidence, eng.audit, auth)  # type: ignore[arg-type]
+    return create_api(core), eng
 
 
-def _signed_in(api) -> TestClient:  # noqa: ANN001
+PASSWORD = "correct horse battery"
+
+
+def _signed_in(api, username: str = "tess", role: Role = Role.TESTER) -> TestClient:  # noqa: ANN001
+    auth: AuthService = api.state.core.auth
+    if api.state.core.store.get_user(username) is None:
+        auth.create_user(username, PASSWORD, role, by="setup")
     client = TestClient(api, follow_redirects=False)
     client.__enter__()
-    assert client.get("/login", params={"code": "letmein"}).status_code == 303
+    r = client.post("/auth/login", json={"username": username, "password": PASSWORD}, headers={"X-RH-Request": "1"})
+    assert r.status_code == 200, r.text
     return client
 
 
@@ -372,14 +381,15 @@ def test_ui_needs_sign_in_and_rejects_cross_site_requests(tmp_path):
     with TestClient(api, follow_redirects=False) as anon:
         assert anon.get("/api/scans").status_code == 401
         assert anon.post("/api/scans", json={"target": "example.com"}, headers=POST).status_code == 401
-        assert anon.get("/login", params={"code": "wrong"}).status_code == 401
-        page = anon.get("/")
+        home = anon.get("/")
+        assert home.status_code == 303 and home.headers["location"] == "/login"  # not signed in: no app page
+        page = anon.get("/login")
         assert page.status_code == 200 and "script-src 'self'" in page.headers["content-security-policy"]
         assert anon.get("/", headers={"Host": "attacker.test"}).status_code == 400  # DNS rebinding
     client = _signed_in(api)
     try:
         cookie = client.cookies.get("rh_session")
-        assert cookie and cookie != "letmein"  # the link's code is not the session secret
+        assert cookie and eng.store.get_session(cookie) is None  # the database holds a hash, not the cookie
         assert client.get("/api/scans").json() == {"scans": []}
         body = {"target": "example.com"}
         assert client.post("/api/scans", json=body).status_code == 403  # no custom header: a plain form post
@@ -436,7 +446,8 @@ def test_ui_active_switch_is_enforced_on_the_server(tmp_path):
         log = client.get("/api/audit", params={"verify": True}).json()
         assert log["chain"]["ok"] is True
         created = [e for e in log["entries"] if e["action"] == "scan.created" and e["scan_id"] == scan_id][0]
-        assert created["actor"] == "tester@lab" and created["interface"] == "ui"
+        assert created["actor"] == "tess" and created["interface"] == "ui"  # the signed-in user, not the OS user
+        assert {e["actor"] for e in log["entries"] if e["scan_id"] == scan_id} == {"tess"}
         assert created["detail"]["active_opt_in"] is True
         assert sum(e["action"] == "scan.denied" for e in log["entries"]) == 3
     finally:

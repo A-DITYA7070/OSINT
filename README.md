@@ -5,9 +5,10 @@ recon tools in hardened Docker containers **in parallel**, builds an entity grap
 evidence-backed findings, and writes reports. Drive it from the **web UI**, the **CLI** or any
 **MCP client** (Claude Desktop, Cursor, local agents).
 
-> Milestone 2: SDK + kernel + web UI + CLI + MCP server, 19 collectors (14 run inside a Kali image:
-> 8 passive, 5 standard, 6 active), 7 analyzers, Markdown/HTML/JSON reports, and an egress guard on every
-> tool container. User roles, the AI harness and web search come later.
+> Milestone 3: SDK + kernel + web UI + CLI + MCP server, 37 collectors (30 run inside a Kali image:
+> 16 passive, 10 standard, 11 active), 12 analyzers, Markdown/HTML/JSON reports, an egress guard on every
+> tool container, PostgreSQL or SQLite storage, and user accounts with roles. The job queue, the AI
+> harness and web search come later.
 
 ## Quick start (Linux server)
 
@@ -28,14 +29,20 @@ uv run reconharness scan example.com --i-am-authorized
 # Active: standard + port scan, TLS checks, content discovery and vulnerability scans
 uv run reconharness scan example.com --i-am-authorized --active
 
-# Web UI on http://127.0.0.1:8765 (prints a sign-in link)
+# PostgreSQL (optional; without it data goes to one SQLite file)
+uv run reconharness db up                 # local PostgreSQL in Docker, config switched to it
+uv run reconharness db migrate-sqlite     # copy existing SQLite data across (once)
+
+# Web UI on http://127.0.0.1:8765: create the first admin, then sign in
+uv run reconharness user add <name> --role admin
 uv run reconharness serve
 ```
 
 Reports land in `~/.reconharness/reports/<scan_id>/` (`report.md`, `report.html`; add `-f md,html,json`).
 
 Other commands: `scans`, `findings <scan_id>`, `report <scan_id> --fmt html --out r.html`, `playbooks`, `mcp`,
-`evidence <scan_id> [--verify]`, `audit [--scan <scan_id>] [--verify]`.
+`evidence <scan_id> [--verify]`, `audit [--scan <scan_id>] [--verify]`, `db status|up|stop|migrate-sqlite`,
+`user add|list|passwd|role|disable|enable`.
 
 ## How a scan runs
 
@@ -63,6 +70,43 @@ detected by `reconharness audit --verify`. The log is tamper-evident, not tamper
 to the database can still drop the newest entries or rebuild the chain, so forward it to an external sink if
 you need stronger guarantees. Scans run before this feature have no evidence links or audit entries.
 
+## What the report contains
+
+The report is an inventory of everything the scan recorded, not only the findings. Markdown, HTML and
+JSON carry the same data.
+
+| Section | Contents |
+|---|---|
+| Findings | Analyzer results, with the entities and evidence each is based on |
+| Exposed keys and credentials | Kind, redacted hint, length, file, line and commit of every secret found |
+| Access without sign-in | Endpoints that answered an anonymous request with content; services that accept a connection without a password |
+| Web endpoints | Every in-scope URL with status, sign-in state, title, technology. Archived URLs are listed and marked as not requested by the scan |
+| Open services | Every open port with product, TLS versions, and whether it answers without a password |
+| Subdomains, IP addresses, Email addresses | Every one recorded, with what it resolves to and which sources reported it |
+| Public repositories | The target's own repositories, and third-party code that mentions its domains with the matching files |
+| Cloud storage and apps | AWS, Azure and Google Cloud resources named after the target, and whether each is open. Name matches: ownership is not confirmed |
+| Scanner matches | Every nuclei and nikto match with where it matched, plus allowed zone transfers and subdomains open to takeover |
+| Other domains seen | Out-of-scope and look-alike domains, listed and never contacted |
+
+**Secrets are redacted before they are stored.** The scanners keep the first four characters and the
+length; the full value never leaves the tool container, so the database, the evidence files and the
+report cannot leak a usable key. Found keys are not tested against the provider.
+
+**Sign-in state** is judged from one ordinary response: status code, where a redirect points, the page
+title, and whether the page has a password field. "Answers without sign-in" is normal for a public
+website; the report lists every such endpoint so each can be confirmed as intended, and raises the ones
+whose name or title suggests they are not public (admin, staging, dashboard and similar).
+
+**GitHub.** An organisation counts as the target's only when its own profile names an in-scope domain
+as its website or email. Of its repositories, the 40 most recently pushed non-forks are searched for
+secrets (`module_config: {github: {max_scanned_repos: 40}}`); the rest are listed. Third-party
+repositories that mention the target are listed with the matching files and are not scanned. Code
+search needs a token: add `github_token: <token>` to `secrets.yaml` (a token with no scopes is
+enough). Without one, only the organisation lookup runs, at 60 requests an hour.
+
+Not covered: passwords from breach data (needs a licensed source), secrets in third-party
+repositories, and repositories larger than the 256 MB work area.
+
 ## Scan depth and the active switch
 
 | Depth | What reaches the target | Needs |
@@ -82,19 +126,71 @@ in the target's logs and alerts from its monitoring. Scanner output is a lead to
 
 ## Web UI
 
-`reconharness serve` starts one FastAPI app on `127.0.0.1:8765` and prints a sign-in link that is valid for
-that run. Pages: **Scans**, **New scan** (target, scope, depth, the active switch, the permission box),
-a scan page (findings, assets, live activity per tool, raw evidence with integrity state, reports),
-**Tools** and **Audit log**.
+`reconharness serve` starts one FastAPI app on `127.0.0.1:8765`. Sign in with a username and password.
+Pages: **Scans**, **New scan** (target, scope, depth, the active switch, the permission box), a scan page
+(findings, assets, live activity per tool, raw evidence with integrity state, reports), **Tools**,
+**Audit log**, **Users** (admins) and your account (change password).
 
-- Every API call needs the session cookie from the sign-in link; state-changing calls also need a custom
-  header and a same-origin `Origin`, so another site open in the browser cannot start a scan.
+- Every API call needs a signed-in session; state-changing calls also need a custom header and a
+  same-origin `Origin`, so another site open in the browser cannot start a scan.
 - Host header check (DNS rebinding), strict Content-Security-Policy, no inline script or style.
 - Scan data is target-controlled text: the page writes it with `textContent` only, and HTML reports open
   with a `sandbox` policy.
-- One operator, no roles. Scans run inside the server process: stopping the server stops them (their
-  containers are removed and the scan is marked cancelled). `--host 0.0.0.0` exposes it to the network
-  without TLS; keep it behind a VPN or a TLS proxy.
+- Scans run inside the server process: stopping the server stops them (their containers are removed and
+  the scan is marked cancelled). `--host 0.0.0.0` exposes it to the network without TLS, so passwords
+  and session cookies cross the network in clear text; keep it behind a VPN or a TLS proxy.
+
+### Users and roles
+
+| Role | Can do |
+|---|---|
+| `viewer` | Read scans, findings, evidence, reports, tools and the audit log. |
+| `tester` | Everything a viewer can, plus start and stop scans (passive, standard and active). |
+| `admin` | Everything a tester can, plus add users, change roles, reset passwords, disable accounts. |
+
+Create the first admin on the server with `reconharness user add <name> --role admin` (it asks for the
+password); after that admins manage users from the **Users** page. The rules are enforced on the server
+for every call:
+
+- Passwords: at least 12 characters, stored as salted scrypt hashes (N=2^17), never logged.
+- Five wrong passwords lock the account for 15 minutes; sign-in attempts are also limited to 10 a minute
+  per client address.
+- Sessions are random tokens in an `HttpOnly`, `SameSite=Strict` cookie. The database stores only the
+  token's SHA-256. A session ends after 12 hours, or after 2 hours without use.
+- Changing a password, changing a role or disabling a user ends that user's sessions at once.
+- The last enabled admin cannot be disabled or demoted.
+- Sign-ins, failures, sign-outs and every account change are in the audit log, and a scan's audit
+  entries carry the name of the user who started it.
+
+The CLI and the MCP server do not sign in. They run as the operating-system user on the machine that
+holds the database credentials, and the audit log records them under that name. Anyone with a shell on
+that machine and read access to `secrets.yaml` has full access; the roles above govern the web UI.
+
+## Database
+
+Without configuration, everything is stored in one SQLite file (`~/.reconharness/reconharness.db`):
+no server, right for one tester on one machine. Set `database_url` to use PostgreSQL, which lets the
+UI, the CLI and several testers share one set of results.
+
+```bash
+reconharness db up               # start a local PostgreSQL 16 container and write database_url
+reconharness db migrate-sqlite   # copy the SQLite data into the (empty) PostgreSQL database
+reconharness db status           # backend, schema version, row counts, audit chain check
+reconharness db stop             # stop the container; data stays in the reconharness-pgdata volume
+```
+
+- `db up` binds PostgreSQL to `127.0.0.1:54329` only, generates its password into `secrets.yaml`
+  (`db_password`) and never prints it. The container restarts with Docker.
+- For a shared server, set `database_url: postgresql://user@host:5432/dbname` yourself and put the
+  password in `secrets.yaml` as `db_password` (or `RH_SECRET_DB_PASSWORD`). Use TLS (`?sslmode=require`)
+  when the server is on another machine.
+- `migrate-sqlite` reads a snapshot of the SQLite file and never changes it, copies everything in one
+  transaction, then checks row counts and the audit hash chain. It refuses a database that already holds
+  data. Sessions are not copied. The SQLite file stays as a backup.
+- The schema is versioned (`schema_version` table); upgrades are applied on start, under a lock.
+- Evidence files stay on disk under `~/.reconharness/evidence`; the database holds their paths and
+  hashes. Back up the database and that folder together.
+- Timestamps and JSON are stored as text in both databases so that audit hashes stay valid across a move.
 
 ## Built-in modules
 
@@ -102,6 +198,24 @@ a scan page (findings, assets, live activity per tool, raw evidence with integri
 |---|---|---|---|
 | `crtsh` | Python collector | passive | domain → subdomain, email |
 | `rdap` | Python collector | passive | domain → registrar, dates, nameservers |
+| `archiveurls` | Python collector | passive | domain → pages and API paths the target served in the past, from the Wayback Machine index (does the job of gau, whose Kali package cannot read the current index). Query values are dropped; parameter names are kept |
+| `github` | Python collector | passive | domain → the target's public repositories, and other public code that mentions its domains |
+| `gitleaks` | Kali image | passive | the target's own repository → secrets in its full history (redacted) |
+| `websecrets` | Kali image | light | site root url → keys and credentials in the page and its scripts (redacted) |
+| `trufflehog` | Kali image | passive | the target's own repository → secrets by a second scanner (redacted, never verified against the provider) |
+| `findomain` | Kali image | passive | domain → subdomains |
+| `cloudenum` | Kali image | passive | domain → cloud storage and apps named after the target |
+| `fierce` | Kali image | light | domain → hosts from about 1,600 common names; reports an allowed zone transfer |
+| `dnsenum` | Kali image | light | domain → name servers, mail servers, zone transfer contents, common host names |
+| `subjack` | Kali image | light | domain, subdomain → hosts pointing at an unclaimed third-party service |
+| `katana` | Kali image | active | site root url → pages, files and API paths, two links deep |
+| `paramspider` | Kali image | passive | domain → archived URLs that carried query parameters |
+| `s3scanner` | Kali image | passive | domain → S3 buckets named after the target, and what anyone can read or write |
+| `massdns` | Kali image | light | domain → hosts from 20,000 common names (skipped on wildcard DNS) |
+| `wpscan` | Kali image | active | site root url → WordPress version, theme, plugins, user names, exposed backups (no API token: no vulnerability lookup) |
+| `sslyze` | Kali image | active | domain, subdomain → old TLS versions and known TLS weaknesses on port 443 |
+| `lbd` | Kali image | active | site root url → whether the site is load balanced |
+| `parsero` | Kali image | active | site root url → paths listed in robots.txt that answer |
 | `subfinder` | Docker tool | passive | domain → subdomain |
 | `dnsx` | Docker tool | light | domain/subdomain → ip, CNAME |
 | `httpx` | Docker tool | light | domain/subdomain → url (status, title, tech) |
@@ -194,6 +308,7 @@ MCP clients can only start playbooks up to `mcp_max_mode` (default **passive**),
 
 ```yaml
 max_workers: 8
+database_url: null           # unset: SQLite file. postgresql://user@host:port/dbname for PostgreSQL
 default_playbook: standard-domain
 mcp_max_mode: passive        # passive | light | active (active scans still cannot start over MCP)
 allow_active: true           # false: nobody can start an active scan from this installation
@@ -208,7 +323,9 @@ extra_playbook_dirs: []
 
 Secrets: `~/.reconharness/secrets.yaml` (chmod 600) or `RH_SECRET_<NAME>` environment variables.
 A module only receives the secrets its manifest declares (enforced by the kernel for every module kind);
-tool containers get them as environment variables, never on the command line.
+tool containers get them as environment variables, never on the command line. `db_password` is used
+for the database connection only and is never passed to a module. `secrets.yaml` is plain text:
+protect it with file permissions and disk encryption.
 
 ## Security model
 
@@ -224,6 +341,7 @@ tool containers get them as environment variables, never on the command line.
   decision. Both are checked by the engine and audited.
 - Egress guard on every tool container: scope is enforced on the network too, not only by what the
   engine hands each tool (see below).
+- Web UI access needs a user account; roles are checked on the server for every call (see Users and roles).
 
 ## Egress guard
 
@@ -236,9 +354,9 @@ Each manifest declares what its tool may reach (`egress:`):
 
 | Profile | Reaches | Used by |
 |---|---|---|
-| `internet` | Any public address. | Passive data-source tools, amass |
+| `internet` | Any public address. | Passive data-source tools, amass, subjack |
 | `dns` | Port 53 only, to any public resolver or nameserver. | dnsx, dnsrecon |
-| `targets` | Only the addresses of the in-scope hosts that job was given, plus in-scope `--cidr` ranges. | httpx, whatweb and all six active tools |
+| `targets` | Only the addresses of the in-scope hosts that job was given, plus in-scope `--cidr` ranges. | httpx, whatweb and all eleven active tools |
 
 - **Built from the job's inputs.** The guard resolves the job's hosts itself, allows exactly those
   addresses and pins them in the container's hosts file, so the tool and the firewall agree. A redirect,
@@ -249,7 +367,7 @@ Each manifest declares what its tool may reach (`egress:`):
 - **Audited.** Each `job.finished` entry records the profile, the addresses that were allowed, names
   that did not resolve, and the packets and destinations the guard blocked. Blocked traffic also shows
   in the scan's live activity.
-- **Limits.** The two Python collectors (`crtsh`, `rdap`) run in the reconharness process and call one
+- **Limits.** The four Python collectors (`crtsh`, `rdap`, `archiveurls`, `github`) run in the reconharness process and call one
   fixed service each; they are not behind the guard. Passive tools may reach any public address, which
   includes the target's own: "passive" is a property of the tool, not something the network can prove.
   A tool run as a local binary instead of in Docker cannot be guarded, so only `internet`-profile tools
@@ -263,10 +381,11 @@ Each manifest declares what its tool may reach (`egress:`):
 ```
 src/reconharness/
   sdk/          public contracts: models, entity types, module interfaces, tool manifest schema
-  core/         kernel: registry, event bus, scheduler/engine, policy, store, runner, config
+  core/         kernel: registry, event bus, scheduler/engine, policy, store (SQLite + PostgreSQL),
+                auth (users, roles, sessions), audit, runner, config
   modules/      built-in modules (import only from sdk): collectors, parsers, analyzers, reporters,
                 manifests/*.yaml, playbooks/*.yaml
-  interfaces/   CLI, MCP server, REST API (api.py) and the web UI (web/)
+  interfaces/   CLI, MCP server, REST API (api.py), database admin (dbadmin.py) and the web UI (web/)
 tests/
 ```
 
@@ -276,7 +395,10 @@ Dependency rule (enforced with import-linter): `modules → sdk ← core`; the k
 
 ```bash
 uv sync --extra dev
-uv run pytest
+uv run pytest                    # SQLite
+# the same suite against PostgreSQL (a database whose name contains "test"; it is emptied per test):
+RH_TEST_DATABASE_URL=postgresql://reconharness@127.0.0.1:54329/reconharness_test \
+  RH_TEST_DATABASE_PASSWORD=... uv run pytest
 uv run ruff check src tests
 ```
 

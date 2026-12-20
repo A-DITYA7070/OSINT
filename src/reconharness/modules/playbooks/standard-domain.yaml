@@ -6,6 +6,7 @@ max_depth: 3
 job_budget: 500
 time_budget: 3600
 collectors: all
+# katana, subjack and the other new tools follow their own level: only passive and standard tools run here.
 # amass is left out: it takes about 10 minutes per domain and, on the scans measured, returned no
 # names the faster sources had not already found. The active playbook still runs it.
 disabled: [amass]

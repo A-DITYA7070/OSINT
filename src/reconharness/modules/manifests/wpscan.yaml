@@ -1,0 +1,55 @@
+id: wpscan
+name: WPScan (Kali)
+description: On WordPress sites, reads the version, theme, plugins and user names, and looks for exposed backups
+category: cms
+mode: active           # several hundred requests per WordPress site; a site that is not WordPress gets a handful
+egress: targets        # network: only the site it was given
+license: WPScan Public Source License
+homepage: https://github.com/wpscanteam/wpscan
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: url
+  match: '^https?://[^/]+/$'     # the root of each site
+# The WPScan database is baked into the image under /opt/wpscan (--no-update: nothing is downloaded at
+# run time). No API token is used, so known-vulnerability lookups are not included; the version and
+# plugin list are what the report carries.
+# -e u1-10,cb,dbe: the first ten user ids, configuration backups and database exports.
+# A site that is not WordPress ends the scan early with a short note and no assets.
+# The URL is passed as an argument ($1) and never becomes part of the script text.
+command:
+  - sh
+  - -c
+  - >-
+    HOME=/opt/wpscan wpscan --url "$1" --no-update --no-banner --cache-dir /tmp/wpcache
+    --max-threads 5 --request-timeout 15 --plugins-detection passive -e u1-10,cb,dbe
+    -f json -o "$2/wpscan.json" >/dev/null 2>&1;
+    [ -s "$2/wpscan.json" ] || { echo "wpscan wrote no result for $1" >&2; exit 3; }
+  - wpscan
+  - "{{target}}"
+  - "{{output_dir}}"
+produces: [url, vulnerability]
+output:
+  format: json
+  file: wpscan.json
+  map:
+    - where_not: {"$.version.number": null}
+      entity: url
+      value: "$.target_url"
+      attrs:
+        cms: WordPress
+        wordpress_version: "$.version.number"
+        wordpress_version_status: "$.version.status"
+        wordpress_theme: "$.main_theme.slug"
+        wordpress_plugins: "$.plugins[keys]"
+        wordpress_users: "$.users[keys]"
+    - each: "$.interesting_findings[*]"
+      entity: vulnerability
+      value: {join: [{join: ["wordpress", "$.type"], sep: "-"}, "$.url"], sep: " @ "}
+      attrs:
+        name: "$.to_s"
+        severity: info
+        tool: wpscan
+limits: {timeout: 900, memory: 768m, cpus: 1.0, concurrency: 1}

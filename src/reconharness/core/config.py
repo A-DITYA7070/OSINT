@@ -25,6 +25,9 @@ class Settings(BaseModel):
     egress: Literal["enforce", "off"] = "enforce"
     egress_image: str = "reconharness/egress:latest"
     egress_allow_private: bool = False  # true: private and loopback addresses are reachable (internal tests, labs)
+    # Database. Unset: one SQLite file under `home`. Set: PostgreSQL, e.g.
+    # postgresql://reconharness@127.0.0.1:54329/reconharness (the password comes from the db_password secret).
+    database_url: str | None = None
     default_playbook: str = "standard-domain"
     mcp_max_mode: Mode = Mode.PASSIVE  # most intrusive playbook an MCP client may start
     allow_active: bool = True  # false: nobody can start an active scan from this installation
@@ -66,6 +69,8 @@ class Settings(BaseModel):
             data["max_workers"] = int(os.environ["RH_MAX_WORKERS"])
         if "RH_DOCKER_NETWORK" in os.environ:
             data["docker_network"] = os.environ["RH_DOCKER_NETWORK"]
+        if "RH_DATABASE_URL" in os.environ:
+            data["database_url"] = os.environ["RH_DATABASE_URL"] or None
         if "RH_EGRESS" in os.environ:
             data["egress"] = os.environ["RH_EGRESS"]
         if "RH_EGRESS_ALLOW_PRIVATE" in os.environ:
@@ -81,5 +86,6 @@ def load_secrets(settings: Settings) -> dict[str, str]:
         secrets.update({str(k): str(v) for k, v in (yaml.safe_load(f.read_text(encoding="utf-8")) or {}).items()})
     for k, v in os.environ.items():
         if k.startswith("RH_SECRET_"):
-            secrets[k.removeprefix("RH_SECRET_")] = v
+            # lower-cased: Windows upper-cases variable names, and secret names are lower case everywhere else
+            secrets[k.removeprefix("RH_SECRET_").lower()] = v
     return secrets

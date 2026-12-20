@@ -1,0 +1,35 @@
+id: fierce
+name: Fierce DNS reconnaissance (Kali)
+description: Tries a zone transfer, then about 1,600 common host names, and looks up addresses next to each one found
+category: dns
+mode: light            # DNS queries only; nothing is sent to web or other services on the target
+egress: dns            # network: DNS only
+license: GPL-3.0
+homepage: https://github.com/mschwager/fierce
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: domain
+# The first line names the domain so that an allowed zone transfer can be reported against it.
+# The domain is passed as an argument ($1) and never becomes part of the script text.
+command: ["sh", "-c", "echo \"DOMAIN: $1\"; exec fierce --domain \"$1\"", "fierce", "{{target}}"]
+produces: [subdomain, ip, vulnerability]
+output:
+  format: regex
+  map:
+    - pattern: 'Found: (?P<host>[A-Za-z0-9._-]+?)\. \((?P<ip>[0-9A-Fa-f.:]+)\)'
+      entity: subdomain
+      value: "$.host"
+      attrs: {seen_by: fierce}
+      relations:
+        - {type: resolves_to, entity: ip, value: "$.ip"}
+    - pattern: '(?s)\ADOMAIN: (?P<domain>[A-Za-z0-9.-]+)\s.*?^Zone: success'
+      entity: vulnerability
+      value: {join: ["dns-zone-transfer", "$.domain"], sep: " @ "}
+      attrs:
+        name: DNS zone transfer allowed to anyone
+        severity: medium
+        tool: fierce
+limits: {timeout: 900, memory: 256m, cpus: 0.5, concurrency: 1}

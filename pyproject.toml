@@ -15,6 +15,7 @@ dependencies = [
     "mcp>=1.2",
     "fastapi>=0.110",
     "uvicorn>=0.30",
+    "psycopg[binary]>=3.2",
 ]
 
 [project.optional-dependencies]
@@ -49,6 +50,8 @@ ignore = ["S101", "S603", "S607", "ASYNC109", "ASYNC240"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S"]
+"tests/test_exposure.py" = ["S", "E501"]
+"tests/test_kali_osint.py" = ["S", "E501"]  # long literal fixtures
 "src/reconharness/modules/reporters/*" = ["E501"]
 "src/reconharness/modules/analyzers/*" = ["E501"]
 

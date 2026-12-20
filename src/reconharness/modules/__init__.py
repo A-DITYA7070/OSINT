@@ -12,10 +12,12 @@ DOCKER_DIR = Path(__file__).parent / "docker"  # bundled Dockerfiles, one folder
 
 
 def builtin_modules() -> list[Module]:
+    from reconharness.modules.analyzers.exposure import EXPOSURE_ANALYZERS
     from reconharness.modules.analyzers.rules import ANALYZERS
+    from reconharness.modules.collectors.github import COLLECTORS as GITHUB
     from reconharness.modules.collectors.web_sources import COLLECTORS
     from reconharness.modules.parsers.generic import PARSERS
     from reconharness.modules.parsers.xml_tools import XML_PARSERS
     from reconharness.modules.reporters.reports import REPORTERS
 
-    return [*PARSERS, *XML_PARSERS, *COLLECTORS, *ANALYZERS, *REPORTERS]
+    return [*PARSERS, *XML_PARSERS, *COLLECTORS, *GITHUB, *ANALYZERS, *EXPOSURE_ANALYZERS, *REPORTERS]

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in - reconharness</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="signin">
+<main class="signin-box">
+  <div class="brand">reconharness</div>
+  <form id="login" class="panel" autocomplete="on">
+    <h1>Sign in</h1>
+    <label class="field"><span>Username</span>
+      <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64" required autofocus></label>
+    <label class="field"><span>Password</span>
+      <input id="password" name="password" type="password" autocomplete="current-password" maxlength="256" required></label>
+    <p id="error" class="error" role="alert" hidden></p>
+    <button id="submit" class="primary wide" type="submit">Sign in</button>
+  </form>
+  <p class="muted small">Accounts are created by an admin, or on the server with <span class="mono">reconharness user add</span>.</p>
+</main>
+<script src="/static/login.js"></script>
+</body>
+</html>

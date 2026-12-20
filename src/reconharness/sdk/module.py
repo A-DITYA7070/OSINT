@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 
 from reconharness.sdk.models import CollectResult, Entity, Evidence, Finding, Mode, ParseResult, Relation, Scan
 
-SDK_VERSION = "1.3"  # 1.1: ReportData.evidence; 1.2: Collector.accepts; 1.3: egress specs
+SDK_VERSION = "1.4"  # 1.1: ReportData.evidence; 1.2: Collector.accepts; 1.3: egress specs
 
 
 class ModuleKind(StrEnum):

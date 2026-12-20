@@ -107,6 +107,10 @@ class Engine:
         self.allow_active = allow_active
         self._global = asyncio.Semaphore(max_workers)
         self._runs: dict[str, _ScanRun] = {}
+        self._actors: dict[str, str] = {}  # scan id -> who started it, so its audit entries carry that name
+
+    def _rec(self, action: str, scan_id: str | None = None, actor: str | None = None, **detail: Any) -> None:
+        self.audit.record(action, scan_id, actor=actor or (self._actors.get(scan_id) if scan_id else None), **detail)
 
     # public API ---------------------------------------------------------------
     def create_scan(
@@ -117,6 +121,7 @@ class Engine:
         cidrs: list[str] | None = None,
         attested_authorized: bool = False,
         active_opt_in: bool = False,
+        actor: str | None = None,
     ) -> Scan:
         root = validate_target(target)
         if playbook_id not in self.playbooks:
@@ -126,14 +131,16 @@ class Engine:
             Policy.check_start(pb.max_mode, authorized=attested_authorized, active_opt_in=active_opt_in,
                                allow_active=self.allow_active)
         except PolicyDenied as exc:
-            self.audit.record("scan.denied", target=root, playbook=pb.id, max_mode=pb.max_mode.value,
+            self._rec("scan.denied", actor=actor, target=root, playbook=pb.id, max_mode=pb.max_mode.value,
                               reason=str(exc))
             raise
         domains = sorted({root, *(validate_target(d) for d in (extra_domains or []))})
         scan = Scan(target=root, playbook=pb.id, scope_domains=domains, scope_cidrs=cidrs or [],
-                    max_mode=pb.max_mode)
+                    max_mode=pb.max_mode, created_by=actor or self.audit.actor)
         self.store.create_scan(scan)
-        self.audit.record("scan.created", scan.id, target=root, playbook=pb.id, max_mode=pb.max_mode.value,
+        if scan.created_by:
+            self._actors[scan.id] = scan.created_by
+        self._rec("scan.created", scan.id, actor=actor, target=root, playbook=pb.id, max_mode=pb.max_mode.value,
                           scope_domains=domains, scope_cidrs=scan.scope_cidrs,
                           attested_authorized=attested_authorized,
                           active_opt_in=active_opt_in and pb.max_mode == Mode.ACTIVE)
@@ -143,6 +150,8 @@ class Engine:
         scan = self.store.get_scan(scan_id)
         if scan is None:
             raise ValueError(f"no scan {scan_id}")
+        if scan.created_by:
+            self._actors[scan.id] = scan.created_by
         pb = self.playbooks[scan.playbook]
         policy = Policy(ScopeRules(scan.scope_domains, scan.scope_cidrs, exclude or []), max_mode=scan.max_mode)
         run = _ScanRun(scan=scan, playbook=pb, policy=policy)
@@ -151,7 +160,7 @@ class Engine:
         self.store.update_scan(scan)
         try:
             await self._preflight(run)
-            self.audit.record("scan.started", scan.id, exclude=policy.scope.exclude,
+            self._rec("scan.started", scan.id, exclude=policy.scope.exclude,
                               unavailable_modules=sorted(run.unavailable),
                               egress=getattr(self.runner, "egress_mode", "unknown"))
             await self.bus.emit(Events.SCAN_STARTED, scan.id, target=scan.target, playbook=pb.id,
@@ -184,19 +193,19 @@ class Engine:
             scan.finished = utcnow()
             self.store.update_scan(scan)
             self._runs.pop(scan.id, None)
-            self.audit.record("scan.finished", scan.id, status=scan.status.value, error=scan.error,
+            self._rec("scan.finished", scan.id, status=scan.status.value, error=scan.error,
                               jobs=run.jobs_started, entities=self.store.counts(scan.id),
                               findings=len(self.store.findings(scan.id)), job_budget_hit=run.budget_hit,
                               time_budget_hit=run.timed_out)
         await self.bus.emit(Events.SCAN_COMPLETED, scan.id, status=scan.status.value)
         return scan
 
-    async def cancel(self, scan_id: str) -> bool:
+    async def cancel(self, scan_id: str, actor: str | None = None) -> bool:
         run = self._runs.get(scan_id)
         if not run:
             return False
         run.cancelled = True
-        self.audit.record("scan.cancel_requested", scan_id)
+        self._rec("scan.cancel_requested", scan_id, actor=actor)
         await self._cancel_tasks(run)
         run.idle.set()
         return True
@@ -259,11 +268,11 @@ class Engine:
             stats={"counts": self.store.counts(scan_id), "duration_seconds": duration},
         )
 
-    async def report(self, scan_id: str, fmt: str) -> bytes:
+    async def report(self, scan_id: str, fmt: str, actor: str | None = None) -> bytes:
         for r in self.registry.reporters.values():
             if fmt in r.formats:
                 data = await r.render(self.report_data(scan_id), fmt)
-                self.audit.record("report.generated", scan_id, format=fmt, reporter=r.id, bytes=len(data))
+                self._rec("report.generated", scan_id, actor=actor, format=fmt, reporter=r.id, bytes=len(data))
                 return data
         raise ValueError(f"no reporter for format {fmt!r}")
 
@@ -354,7 +363,7 @@ class Engine:
             except PolicyDenied as exc:
                 if c.id not in run.skipped:  # once per module per scan
                     run.skipped[c.id] = str(exc)
-                    self.audit.record("policy.denied", run.scan.id, module=c.id, mode=c.mode.value, reason=str(exc))
+                    self._rec("policy.denied", run.scan.id, module=c.id, mode=c.mode.value, reason=str(exc))
                 continue
             key = (c.id, entity.key)
             if key in run.seen:
@@ -412,7 +421,7 @@ class Engine:
                 job.status = JobStatus.RUNNING
                 job.started = utcnow()
                 self.store.save_job(job)
-                self.audit.record("job.started", run.scan.id, job_id=job.id, module=c.id, mode=c.mode.value,
+                self._rec("job.started", run.scan.id, job_id=job.id, module=c.id, mode=c.mode.value,
                                   input_count=len(inputs), inputs=job.inputs[:50])
                 await self.bus.emit(Events.JOB_STARTED, run.scan.id, module=c.id, inputs=len(inputs))
                 ctx = self._ctx(run.scan, self.graph(run.scan.id), c)
@@ -450,7 +459,7 @@ class Engine:
             try:
                 self.store.save_job(job)
                 if job.started:  # jobs cancelled while still queued never ran
-                    self.audit.record("job.finished", run.scan.id, job_id=job.id, module=c.id,
+                    self._rec("job.finished", run.scan.id, job_id=job.id, module=c.id,
                                       status=job.status.value, produced=job.produced, error=job.error,
                                       evidence_id=job.evidence_id, evidence_sha256=evidence_sha, egress=egress)
             finally:

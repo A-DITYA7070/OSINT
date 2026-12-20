@@ -1,0 +1,36 @@
+id: subjack
+name: Subjack takeover check (Kali)
+description: Finds subdomains that point at a third-party service nobody has claimed, which someone else could register
+category: takeover
+mode: light            # a DNS lookup per host, and one page request for hosts that point at a third-party service
+# subjack asks a public resolver (8.8.8.8) for each host's CNAME record and cannot be pointed at another
+# one, so the targets-only profile leaves it blind. It runs on the internet profile: private addresses
+# stay refused, and the tool itself only ever requests the hosts in its input list.
+egress: internet       # network: public DNS, and the in-scope hosts in this batch
+license: Apache-2.0
+homepage: https://github.com/haccer/subjack
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: [domain, subdomain]
+  batch: true
+  batch_size: 500
+# -v: write a row for every host, so the result file exists even when nothing is vulnerable.
+command: ["subjack", "-w", "{{input_file}}", "-t", "10", "-timeout", "10", "-ssl", "-v",
+          "-o", "{{output_dir}}/subjack.json"]
+produces: [vulnerability]
+output:
+  format: json
+  file: subjack.json
+  map:
+    - where: {vulnerable: true}
+      entity: vulnerability
+      value: {join: ["subdomain-takeover", "$.subdomain"], sep: " @ "}
+      attrs:
+        name: Subdomain points at an unclaimed third-party service
+        severity: high
+        service: "$.service"
+        tool: subjack
+limits: {timeout: 900, memory: 256m, cpus: 0.5, concurrency: 1}

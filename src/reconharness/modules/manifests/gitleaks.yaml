@@ -1,0 +1,71 @@
+id: gitleaks
+name: gitleaks secret scan (Kali)
+description: Searches the full history of the target's own public repositories for keys, tokens and passwords
+category: secrets
+# passive: it reads public repositories from github.com and sends nothing to the target's own hosts.
+mode: passive
+egress: internet       # network: github.com to clone the repository
+license: MIT
+homepage: https://github.com/gitleaks/gitleaks
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: repository     # only repositories the GitHub collector matched to an in-scope domain reach this tool
+  match: '^github\.com/[a-z0-9-]+/[a-z0-9._-]+$'
+# What leaves the container is redacted. gitleaks writes its full report to /tmp, which is memory inside
+# the container and is gone when it exits; jq then writes the copy that is kept, with each secret cut to
+# its first four characters and its length. The repository name is passed as an argument ($1) and never
+# becomes part of the script text.
+# gitleaks' generic-api-key rule also fires on ordinary words that sit next to the word "key" (for example
+# rule names in a Sysmon configuration). A generated key of this length nearly always holds a digit, so a
+# generic match with none is kept and marked confidence: low, and is reported apart from real exposures.
+# The clone lands in /tmp too, which holds 256 MB: a larger repository fails to clone and is reported
+# as a failed job, not silently skipped.
+command:
+  - sh
+  - -c
+  - >-
+    export GIT_TERMINAL_PROMPT=0;
+    timeout 900 git clone --quiet --no-tags --single-branch "https://$1.git" /tmp/repo >/dev/null 2>&1
+    || { echo "could not clone $1 (missing, private, or larger than the 256 MB work area)" >&2; exit 3; };
+    timeout 1200 gitleaks detect --source /tmp/repo --no-banner --log-level error --exit-code 0
+    --report-format json --report-path /tmp/raw.json >/dev/null 2>&1;
+    [ -s /tmp/raw.json ] || echo "[]" > /tmp/raw.json;
+    jq -c --arg repo "$1" '[.[0:500][] | {rule: .RuleID, name: .Description, repo: $repo, file: .File,
+    line: .StartLine, commit: .Commit, date: .Date, author: .Author,
+    hint: (if (.Secret | length) > 8 then .Secret[0:4] + "..." else "..." end), length: (.Secret | length),
+    confidence: (if .RuleID == "generic-api-key" and (.Secret | test("[0-9]") | not) then "low" else "normal" end),
+    location: ($repo + "/blob/" + .Commit + "/" + .File + "#L" + (.StartLine | tostring))}]'
+    /tmp/raw.json > "$2/secrets.json"
+  - gitleaks
+  - "{{target}}"
+  - "{{output_dir}}"
+produces: [secret]
+output:
+  format: json
+  file: secrets.json
+  map:
+    - entity: secret
+      value:
+        sep: " @ "
+        join: [{join: ["$.rule", "$.hint"], sep: " "}, "$.location"]
+      attrs:
+        tool: gitleaks
+        found_in: repository
+        detector: "$.rule"
+        name: "$.rule"
+        description: "$.name"
+        hint: "$.hint"
+        length: "$.length"
+        confidence: "$.confidence"
+        repository: "$.repo"
+        file: "$.file"
+        line: "$.line"
+        commit: "$.commit"
+        date: "$.date"
+        author: "$.author"
+      relations:
+        - {type: exposes_secret, entity: repository, value: "$.repo", direction: in}
+limits: {timeout: 2400, memory: 1g, cpus: 1.0, concurrency: 2}

@@ -14,6 +14,7 @@ input:
   type: url
   batch: true
   batch_size: 200
+  match: '^https?://[^/]+/$'     # one check per site, not per path a crawler found
 command: ["whatweb", "-a", "1", "--no-errors", "--color=never", "--follow-redirect=same-site", "-t", "10",
           "--open-timeout", "10", "-i", "{{input_file}}", "--log-json={{output_dir}}/whatweb.json"]
 produces: [url]

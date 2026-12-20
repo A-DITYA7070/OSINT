@@ -1,0 +1,57 @@
+id: s3scanner
+name: S3Scanner (Kali)
+description: Checks Amazon S3 buckets named after the target and reports what anyone can read or write
+category: cloud
+# passive: every request goes to Amazon. Nothing is sent to the target's own hosts.
+mode: passive
+egress: internet       # network: Amazon S3
+license: MIT
+homepage: https://github.com/sa7mon/S3Scanner
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: domain
+# The names tried are the first label of the domain alone and with 24 common endings. A bucket that
+# exists is a name match, not proof of ownership. In the output 1 means allowed, 0 denied, 2 not known.
+# The domain is passed as an argument ($1) and never becomes part of the script text.
+command:
+  - sh
+  - -c
+  - >-
+    k="${1%%.*}";
+    [ "${#k}" -ge 3 ] || { echo "the name '$k' is too short to search for" >&2; exit 3; };
+    for s in "" -dev -prod -staging -test -backup -backups -data -files -assets -static -media -logs
+    -public -private -uploads -www -web -app -api -docs -archive -internal -terraform -config;
+    do echo "$k$s"; done > /tmp/names.txt;
+    timeout 540 s3scanner -bucket-file /tmp/names.txt -json -threads 4 > "$2/s3.jsonl" 2>/tmp/err.txt;
+    [ -s "$2/s3.jsonl" ] || { tail -n 3 /tmp/err.txt >&2; exit 3; }
+  - s3scanner
+  - "{{target}}"
+  - "{{output_dir}}"
+produces: [cloud]
+output:
+  format: jsonl
+  file: s3.jsonl
+  map:
+    - where: {"$.bucket.exists": 1}
+      entity: cloud
+      value: {join: ["http://", "$.bucket.name", ".s3.amazonaws.com/"], sep: ""}
+      attrs:
+        platform: aws
+        region: "$.bucket.region"
+        state: S3 bucket exists
+        anyone_can_read: "$.bucket.perm_all_users_read"
+        anyone_can_write: "$.bucket.perm_all_users_write"
+        any_aws_user_can_read: "$.bucket.perm_auth_users_read"
+        tool: s3scanner
+    - where: {"$.bucket.exists": 1, "$.bucket.perm_all_users_read": 1}
+      entity: cloud
+      value: {join: ["http://", "$.bucket.name", ".s3.amazonaws.com/"], sep: ""}
+      attrs: {state: OPEN S3 BUCKET, access: public}
+    - where: {"$.bucket.exists": 1, "$.bucket.perm_all_users_write": 1}
+      entity: cloud
+      value: {join: ["http://", "$.bucket.name", ".s3.amazonaws.com/"], sep: ""}
+      attrs: {state: OPEN S3 BUCKET (anyone can write), access: public}
+limits: {timeout: 600, memory: 256m, cpus: 0.5, concurrency: 1}

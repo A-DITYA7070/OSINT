@@ -1,0 +1,69 @@
+id: trufflehog
+name: TruffleHog secret scan (Kali)
+description: Second pass over the target's own public repositories with detectors for several hundred key formats
+category: secrets
+# passive: it reads public repositories from github.com and sends nothing to the target's own hosts.
+mode: passive
+egress: internet       # network: github.com to clone the repository
+license: AGPL-3.0
+homepage: https://github.com/trufflesecurity/trufflehog
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: repository     # only repositories the GitHub collector matched to an in-scope domain reach this tool
+  match: '^github\.com/[a-z0-9-]+/[a-z0-9._-]+$'
+# --no-verification: a found key is never tried against its provider. Using a credential that belongs to
+# someone else is outside what a recon scan is authorised to do.
+# What leaves the container is redacted, the same way as for gitleaks: the full report stays in /tmp
+# (memory, gone when the container exits) and jq writes each secret as its first four characters and
+# its length. TruffleHog's own "Redacted" field is dropped, because for some formats it is the whole value.
+# Some detectors accept any 32-character string that sits near their keyword, so file hashes in a rule
+# set or a lock file are reported as keys. A value that is exactly an MD5, SHA-1 or SHA-256 in shape (32,
+# 40 or 64 hexadecimal characters) is kept and marked confidence: low, and is reported apart from real
+# exposures. A few real keys have this shape too, so those rows still need one look.
+# The repository name is passed as an argument ($1) and never becomes part of the script text.
+command:
+  - sh
+  - -c
+  - >-
+    timeout 1500 trufflehog git "https://$1" --no-verification --no-update --json > /tmp/raw.jsonl 2>/tmp/err.txt
+    || { tail -n 3 /tmp/err.txt >&2; echo "trufflehog could not read $1" >&2; exit 3; };
+    jq -c -s --arg repo "$1" '[.[] | select(.SourceMetadata.Data.Git != null) | .SourceMetadata.Data.Git as $g
+    | {rule: ((.DetectorName // "secret") | ascii_downcase), name: ((.DetectorName // "secret") + " credential"),
+    repo: $repo, file: $g.file, line: $g.line, commit: $g.commit, date: $g.timestamp,
+    hint: (if (.Raw | length) > 8 then .Raw[0:4] + "..." else "..." end), length: (.Raw | length),
+    confidence: (if (.Raw | test("^([0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64})$"; "i")) then "low" else "normal" end),
+    location: ($repo + "/blob/" + $g.commit + "/" + $g.file + "#L" + ($g.line | tostring))}]
+    | unique_by(.rule + " " + .location) | .[0:500]'
+    /tmp/raw.jsonl > "$2/secrets.json"
+  - trufflehog
+  - "{{target}}"
+  - "{{output_dir}}"
+produces: [secret]
+output:
+  format: json
+  file: secrets.json
+  map:
+    - entity: secret
+      value:
+        sep: " @ "
+        join: [{join: ["$.rule", "$.hint"], sep: " "}, "$.location"]
+      attrs:
+        tool: trufflehog
+        found_in: repository
+        detector: "$.rule"
+        name: "$.rule"
+        description: "$.name"
+        hint: "$.hint"
+        length: "$.length"
+        confidence: "$.confidence"
+        repository: "$.repo"
+        file: "$.file"
+        line: "$.line"
+        commit: "$.commit"
+        date: "$.date"
+      relations:
+        - {type: exposes_secret, entity: repository, value: "$.repo", direction: in}
+limits: {timeout: 1800, memory: 1g, cpus: 1.0, concurrency: 2}
