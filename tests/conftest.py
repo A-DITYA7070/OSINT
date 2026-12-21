@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import ClassVar
 
 import pytest
@@ -8,7 +9,7 @@ import pytest
 from reconharness.core.engine import Engine
 from reconharness.core.playbook import Playbook
 from reconharness.core.registry import Registry
-from reconharness.core.store import EvidenceStore, SQLiteStore
+from reconharness.core.store import TABLES, EvidenceStore, PostgresStore, SQLiteStore, SqlStore
 from reconharness.modules import builtin_modules
 from reconharness.modules.collectors.web_sources import COLLECTORS
 from reconharness.sdk import (
@@ -126,9 +127,25 @@ class MissingTool(Collector):
         return Health(ok=False, detail="image not pulled")
 
 
+PG_URL = os.environ.get("RH_TEST_DATABASE_URL")  # set to run the whole suite against PostgreSQL
+_open: list[SqlStore] = []
+
+
+def make_store(tmp_path, name: str = "t.db") -> SqlStore:  # noqa: ANN001
+    """A clean store: a fresh SQLite file, or the PostgreSQL test database emptied."""
+    if PG_URL:
+        assert "test" in PG_URL.rsplit("/", 1)[-1], "refusing to empty a database not named *test*"
+        store: SqlStore = PostgresStore(PG_URL, os.environ.get("RH_TEST_DATABASE_PASSWORD"))
+        store._x("TRUNCATE " + ", ".join([*TABLES, "sessions"]) + " RESTART IDENTITY")
+    else:
+        store = SQLiteStore(tmp_path / name)
+    _open.append(store)
+    return store
+
+
 def make_engine(tmp_path, collectors, playbooks=None, max_workers=4):  # noqa: ANN001
     reg = Registry()
-    web_ids = {c.id for c in COLLECTORS}
+    web_ids = {c.id for c in COLLECTORS} | {"github"}
     for m in builtin_modules():
         if m.id not in web_ids:  # no network in tests
             reg.register(m)
@@ -138,7 +155,7 @@ def make_engine(tmp_path, collectors, playbooks=None, max_workers=4):  # noqa: A
         "std": Playbook(id="std", name="std", max_mode=Mode.LIGHT, max_depth=3, job_budget=100, time_budget=30),
         "passive": Playbook(id="passive", name="p", max_mode=Mode.PASSIVE, max_depth=3, job_budget=100),
     }
-    store = SQLiteStore(tmp_path / "t.db")
+    store = make_store(tmp_path)
     return Engine(reg, store, EvidenceStore(tmp_path / "ev"), FakeRunner(), pbs, max_workers=max_workers)
 
 
@@ -147,6 +164,13 @@ def _reset():
     FakeSubfinder.calls.clear()
     FakeDnsx.calls.clear()
     MissingTool.ran = False
+    import reconharness.core.auth as auth
     import reconharness.core.engine as eng
     eng.BATCH_WINDOW = 0.05
+    auth.SCRYPT_N = 2**10  # real cost is 2**17; tests only need the mechanism
     yield
+    while _open:
+        try:
+            _open.pop().close()
+        except Exception:  # noqa: S110 - already closed by the test
+            pass

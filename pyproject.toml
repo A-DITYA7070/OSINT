@@ -15,9 +15,11 @@ dependencies = [
     "mcp>=1.2",
     "fastapi>=0.110",
     "uvicorn>=0.30",
+    "psycopg[binary]>=3.2",
 ]
 
 [project.optional-dependencies]
+anthropic = ["anthropic>=1.0"]  # only for Claude as the model; local and OpenAI-compatible models need no extra package
 dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.5", "mypy>=1.10", "types-PyYAML", "import-linter>=2.0"]
 
 [project.scripts]
@@ -49,6 +51,8 @@ ignore = ["S101", "S603", "S607", "ASYNC109", "ASYNC240"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S"]
+"tests/test_exposure.py" = ["S", "E501"]
+"tests/test_kali_osint.py" = ["S", "E501"]  # long literal fixtures
 "src/reconharness/modules/reporters/*" = ["E501"]
 "src/reconharness/modules/analyzers/*" = ["E501"]
 
@@ -59,6 +63,12 @@ root_package = "reconharness"
 name = "Kernel never imports modules"
 type = "forbidden"
 source_modules = ["reconharness.core", "reconharness.sdk"]
+forbidden_modules = ["reconharness.modules", "reconharness.interfaces"]
+
+[[tool.importlinter.contracts]]
+name = "The AI harness knows no interface and no module"
+type = "forbidden"
+source_modules = ["reconharness.harness"]
 forbidden_modules = ["reconharness.modules", "reconharness.interfaces"]
 
 [[tool.importlinter.contracts]]

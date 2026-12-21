@@ -1,0 +1,38 @@
+id: parsero
+name: Parsero robots.txt audit (Kali)
+description: Reads each site's robots.txt and requests every path it asks search engines to stay away from
+category: content
+mode: active           # one request per Disallow line, on top of the robots.txt itself
+egress: targets        # network: only the site it was given
+license: GPL-2.0
+homepage: https://github.com/behindthefirewalls/Parsero
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: url
+  match: '^https?://[^/]+/$'     # one pass per site
+# Parsero takes a host name and always asks over plain http: the scheme and path are cut from the URL
+# inside the script. Paths that answer 200, 401, 403 or with a redirect are kept; "not found" is dropped.
+# The URL is passed as an argument ($1) and never becomes part of the script text.
+command:
+  - sh
+  - -c
+  - >-
+    h="${1#*://}"; h="${h%%/*}";
+    timeout 240 parsero -u "$h" 2>&1; exit 0
+  - parsero
+  - "{{target}}"
+produces: [url]
+output:
+  format: regex
+  map:
+    - pattern: '(?P<url>https?://[^\s\x1b]+) (?P<status>200|30[1278]|401|403) '
+      entity: url
+      value: "$.url"
+      attrs:
+        status: "$.status"
+        robots_disallowed: true
+        found_by: parsero
+limits: {timeout: 300, memory: 256m, cpus: 0.5, concurrency: 2}

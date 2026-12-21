@@ -116,6 +116,7 @@ class Finding(BaseModel):
     evidence_ids: list[str] = Field(default_factory=list)
     status: str = "new"
     ts: datetime = Field(default_factory=utcnow)
+    found_by: list[str] = Field(default_factory=list)  # tools behind the finding; worked out when read
 
 
 class ParseResult(BaseModel):
@@ -162,6 +163,9 @@ class Scan(BaseModel):
     created: datetime = Field(default_factory=utcnow)
     finished: datetime | None = None
     error: str | None = None
+    created_by: str | None = None  # who started it: a signed-in user, or the OS user for CLI and MCP
+    name: str = ""  # the assessor's label for this scan, e.g. "Q1 external review"
+    description: str = ""  # free text: engagement, ticket, what this run is for
 
 
 class JobStatus(StrEnum):

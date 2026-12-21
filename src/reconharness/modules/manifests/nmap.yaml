@@ -16,7 +16,11 @@ input:
   batch_size: 64
 # -sT: full TCP connect scan, the only kind that works without raw-socket privileges (the sandbox
 # drops every capability). -Pn: no ping, hosts behind a firewall still get scanned. -n: no reverse DNS.
+# --script: four read-only checks that ask a service one question a client would ask first: does FTP accept
+# an anonymous login, do Redis, MongoDB and memcached answer without a password. They run only on ports
+# where that service was identified.
 command: ["nmap", "-sT", "-Pn", "-n", "--top-ports", "100", "--open", "-sV", "--version-light", "-T3",
+          "--script", "ftp-anon,redis-info,mongodb-info,memcached-info",
           "--max-retries", "2", "--host-timeout", "5m", "-iL", "{{input_file}}", "-oX", "{{output_dir}}/nmap.xml"]
 produces: [service]
 output:

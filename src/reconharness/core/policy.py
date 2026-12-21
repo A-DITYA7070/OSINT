@@ -49,9 +49,14 @@ class ScopeRules:
         if entity.type == "cidr":
             net = ipaddress.ip_network(entity.value)
             return Scope.IN if any(net.subnet_of(n) for n in self._nets if n.version == net.version) else Scope.OUT  # type: ignore[arg-type]
+        if entity.type == "repository":
+            # A repository is the target's own only when the collector matched its owner to an in-scope
+            # domain. Anything else (someone else's code that mentions the target) is listed, never scanned.
+            return Scope.IN if entity.attrs.get("ownership") == "target" else Scope.OUT
         host = host_of(entity.type, entity.value)
         if host is None:
-            return Scope.UNKNOWN
+            # a secret found in a repository: only in-scope repositories are ever scanned
+            return Scope.IN if entity.type == "secret" else Scope.UNKNOWN
         try:
             ipaddress.ip_address(host)
             return self.classify_ip(host)

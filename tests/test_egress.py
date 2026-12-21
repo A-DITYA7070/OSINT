@@ -188,7 +188,9 @@ def test_every_bundled_tool_declares_its_network_access():
         if t.mode == Mode.ACTIVE:
             assert t.egress == "targets", name
         if t.egress == "internet":
-            assert t.mode == Mode.PASSIVE or name == "amass", name
+            # amass and subjack carry their own public resolvers and cannot be pointed at another one;
+            # each manifest says why it is on this profile
+            assert t.mode == Mode.PASSIVE or name in ("amass", "subjack"), name
 
 
 def test_default_profile_follows_the_mode():

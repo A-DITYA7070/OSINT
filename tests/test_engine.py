@@ -257,15 +257,15 @@ async def test_audit_log_records_who_ran_what_and_detects_tampering(tmp_path):
     total = len(eng.audit.entries(limit=None))
     assert eng.audit.verify().model_dump() == {"ok": True, "entries": total, "bad_seq": None, "reason": ""}
 
-    db = eng.store._db
-    original = db.execute("SELECT detail FROM audit WHERE seq=3").fetchone()[0]
-    db.execute("UPDATE audit SET detail=? WHERE seq=3", ('{"module": "something-else"}',))
+    x = eng.store._x  # straight to the database, as someone with write access to it would
+    original = x("SELECT detail FROM audit WHERE seq=3").fetchone()["detail"]
+    x("UPDATE audit SET detail=? WHERE seq=3", ('{"module": "something-else"}',))
     check = eng.audit.verify()
     assert not check.ok and check.bad_seq == 3 and "changed" in check.reason
-    db.execute("UPDATE audit SET detail=? WHERE seq=3", (original,))
+    x("UPDATE audit SET detail=? WHERE seq=3", (original,))
     assert eng.audit.verify().ok
 
-    db.execute("DELETE FROM audit WHERE seq=2")
+    x("DELETE FROM audit WHERE seq=2")
     check = eng.audit.verify()
     assert not check.ok and check.bad_seq == 3 and "missing" in check.reason
 

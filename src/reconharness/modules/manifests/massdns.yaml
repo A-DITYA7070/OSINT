@@ -1,0 +1,47 @@
+id: massdns
+name: MassDNS name search (Kali)
+description: Resolves 20,000 common host names under the domain through public DNS resolvers
+category: dns
+mode: light            # DNS queries only, sent to public resolvers
+egress: dns            # network: DNS only
+license: GPL-3.0
+homepage: https://github.com/blechschmidt/massdns
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: domain
+# A domain with wildcard DNS answers for every name, so the search is skipped there: a made-up name is
+# resolved first, and if it answers the job ends with a note and no assets.
+# -s 500: at most 500 lookups in flight, to stay polite to the public resolvers.
+# The domain is passed as an argument ($1) and never becomes part of the script text.
+command:
+  - sh
+  - -c
+  - >-
+    printf '1.1.1.1\n1.0.0.1\n8.8.8.8\n8.8.4.4\n9.9.9.9\n149.112.112.112\n' > /tmp/resolvers.txt;
+    echo "rh-wildcard-check-$$.$1" > /tmp/probe.txt;
+    if massdns -r /tmp/resolvers.txt -t A -o S -q /tmp/probe.txt 2>/dev/null | grep -q ' A ';
+    then echo "wildcard DNS: every name under $1 resolves, so the name search was skipped" >&2;
+    : > "$2/massdns.jsonl"; exit 0; fi;
+    awk -v d="$1" 'NF {print $1 "." d}' /usr/share/dnsrecon/dnsrecon/data/subdomains-top1mil-20000.txt > /tmp/names.txt;
+    timeout 840 massdns -r /tmp/resolvers.txt -t A -o J -q -s 500 -w "$2/massdns.jsonl" /tmp/names.txt 2>/tmp/err.txt;
+    [ -f "$2/massdns.jsonl" ] || { tail -n 3 /tmp/err.txt >&2; exit 3; }
+  - massdns
+  - "{{target}}"
+  - "{{output_dir}}"
+produces: [subdomain, ip]
+output:
+  format: jsonl
+  file: massdns.jsonl
+  map:
+    - each: "$.data.answers[*]"
+      where: {type: A}
+      entity: subdomain
+      value: "$._parent.name"
+      transform: {strip: "."}
+      attrs: {seen_by: massdns}
+      relations:
+        - {type: resolves_to, entity: ip, value: "$.data"}
+limits: {timeout: 900, memory: 512m, cpus: 1.0, concurrency: 1}

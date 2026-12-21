@@ -109,6 +109,29 @@ def normalize_vulnerability(value: str) -> str:
     return f"{check[:200]} @ {where}"
 
 
+_REPO = re.compile(r"^github\.com/[a-z0-9](?:[a-z0-9-]{0,38})/[a-z0-9._-]{1,100}$")
+
+
+def normalize_repository(value: str) -> str:
+    """A public source repository, written github.com/<owner>/<name>."""
+    v = value.strip().lower()
+    v = re.sub(r"^(?:https?://|git@)", "", v).replace("github.com:", "github.com/").removesuffix(".git").rstrip("/")
+    if not _REPO.match(v) or v.endswith(("/.", "/..")):
+        raise InvalidEntity(f"bad repository: {value[:80]!r}")
+    return v
+
+
+def normalize_secret(value: str) -> str:
+    """An exposed key or credential, written '<kind> <redacted hint> @ <where it was found>'.
+
+    Only a redacted hint is ever stored: the first characters and nothing more."""
+    v = " ".join(value.split())
+    what, sep, where = v.partition(" @ ")
+    if not sep or not what or not where or len(where) > 600:
+        raise InvalidEntity(f"bad secret: {value[:60]!r}")
+    return f"{what[:120]} @ {where}"
+
+
 def _is_ip(value: str) -> bool:
     try:
         ipaddress.ip_address(value)
@@ -132,6 +155,9 @@ def host_of(entity_type: str, value: str) -> str | None:
         return value.split("/", 1)[0].rsplit(":", 1)[0] or None
     if entity_type == "service":
         return value.rsplit(":", 1)[0]
+    if entity_type == "secret":
+        where = value.partition(" @ ")[2]
+        return urlsplit(where).hostname if "://" in where else None
     return None
 
 
@@ -176,6 +202,12 @@ for _et in (
                ("service", "product", "version", "tls_protocols")),
     EntityType("vulnerability", normalize_vulnerability, "A check from a scanning tool that matched",
                ("severity", "name", "tool")),
+    EntityType("repository", normalize_repository, "Public source code repository",
+               ("ownership", "description", "pushed_at", "files")),
+    EntityType("secret", normalize_secret, "Exposed key or credential (redacted)",
+               ("name", "hint", "file", "line", "commit")),
+    EntityType("cloud", normalize_text, "Cloud storage or app whose name matches the target (ownership not confirmed)",
+               ("platform", "state", "access")),
     EntityType("organization", normalize_text, "Organisation name"),
     EntityType("artifact", normalize_text, "Unmapped tool output, kept so nothing is lost"),
 ):

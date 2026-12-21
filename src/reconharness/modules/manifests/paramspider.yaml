@@ -1,0 +1,38 @@
+id: paramspider
+name: ParamSpider (Kali)
+description: Past URLs that carried query parameters, from the Wayback Machine, with each value replaced by FUZZ
+category: content
+# passive: it asks web.archive.org and sends nothing to the target.
+mode: passive
+egress: internet       # network: web.archive.org
+license: MIT
+homepage: https://github.com/devanshbatham/ParamSpider
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: domain
+# The web archive often answers "busy" and ParamSpider gives up after 15 seconds, so it is tried up to
+# five times, 20 seconds apart. At most 300 URLs are kept. The domain is passed as an argument ($1) and never becomes part of the script text.
+command:
+  - sh
+  - -c
+  - >-
+    cd /tmp; n=0;
+    while [ "$n" -lt 5 ] && [ ! -f "/tmp/results/$1.txt" ]; do
+    [ "$n" -gt 0 ] && sleep 20; n=$((n+1)); timeout 300 paramspider -d "$1" >/tmp/log.txt 2>&1; done;
+    if [ -f "/tmp/results/$1.txt" ]; then head -n 300 "/tmp/results/$1.txt" > "$2/params.txt";
+    else tail -n 3 /tmp/log.txt >&2; : > "$2/params.txt"; fi
+  - paramspider
+  - "{{target}}"
+  - "{{output_dir}}"
+produces: [url]
+output:
+  format: lines
+  file: params.txt
+  map:
+    - entity: url
+      value: "$.line"
+      attrs: {archived: true, has_parameters: true, found_by: paramspider}
+limits: {timeout: 900, memory: 256m, cpus: 0.5, concurrency: 1}

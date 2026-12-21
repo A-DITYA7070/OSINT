@@ -1,0 +1,43 @@
+id: cloudenum
+name: cloud_enum (Kali)
+description: Looks for AWS, Azure and Google Cloud storage and apps named after the target, and whether they are open
+category: cloud
+# passive: every request goes to Amazon, Microsoft or Google. Nothing is sent to the target's own hosts.
+mode: passive
+egress: internet       # network: AWS, Azure and Google Cloud endpoints, and public DNS
+license: MIT
+homepage: https://github.com/initstring/cloud_enum
+runtime:
+  type: docker
+  image: reconharness/kali:latest
+  build: kali
+input:
+  type: domain
+# The keyword is the first label of the domain (example.com gives "example"). cloud_enum tries it alone
+# and with common additions such as -dev, -backup and -prod. A match is a name match: it shows that a
+# resource with this name exists, not who owns it. The report says so.
+# The domain is passed as an argument ($1) and never becomes part of the script text.
+command:
+  - sh
+  - -c
+  - >-
+    k="${1%%.*}";
+    [ "${#k}" -ge 3 ] || { echo "the name '$k' is too short to search for" >&2; exit 3; };
+    cd /tmp && timeout 1700 cloud_enum -k "$k" -t 10 -l "$2/cloud.json" -f json;
+    [ -f "$2/cloud.json" ] || : > "$2/cloud.json"
+  - cloudenum
+  - "{{target}}"
+  - "{{output_dir}}"
+produces: [cloud]
+output:
+  format: jsonl
+  file: cloud.json
+  map:
+    - entity: cloud
+      value: "$.target"
+      attrs:
+        platform: "$.platform"
+        state: "$.msg"
+        access: "$.access"
+        tool: cloud_enum
+limits: {timeout: 1800, memory: 512m, cpus: 1.0, concurrency: 1}
