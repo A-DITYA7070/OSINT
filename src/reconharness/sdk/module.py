@@ -158,3 +158,6 @@ class ReportData(BaseModel):
     jobs: list[dict[str, Any]]
     stats: dict[str, Any]
     evidence: list[Evidence] = Field(default_factory=list)  # raw output records; `path` is the file name only
+    # entities and findings arrive de-duplicated; these say what each tool found and how much was folded
+    attribution: list[dict[str, Any]] = Field(default_factory=list)
+    merged: dict[str, int] = Field(default_factory=dict)

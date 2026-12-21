@@ -29,6 +29,8 @@ class App:
     evidence: EvidenceStore
     audit: AuditLog
     auth: AuthService
+    llm_api_key: str | None = None  # for the assistant's model provider only
+    search_api_key: str | None = None  # for the web search engine only
 
 
 def build_app(settings: Settings | None = None, interface: str = "cli") -> App:
@@ -46,6 +48,8 @@ def build_app(settings: Settings | None = None, interface: str = "cli") -> App:
     playbooks = load_playbooks(PLAYBOOK_DIR, settings.user_playbook_dir, *settings.extra_playbook_dirs)
     secrets = load_secrets(settings)
     db_password = secrets.pop("db_password", None)  # for the database only; never handed to a module
+    llm_api_key = secrets.pop("llm_api_key", None)  # for the model provider only; never handed to a module
+    search_api_key = secrets.pop("search_api_key", None)  # for the search engine only
     store = open_store(settings.database_url, settings.db_path, db_password)
     runner = ProcessRunner(settings.docker_bin, settings.docker_network,
                            egress_image=settings.egress_image if settings.egress == "enforce" else None,
@@ -57,4 +61,5 @@ def build_app(settings: Settings | None = None, interface: str = "cli") -> App:
                     secrets=secrets, max_workers=settings.max_workers,
                     module_config=settings.module_config, audit=audit,
                     allow_active=settings.allow_active)
-    return App(settings, registry, store, runner, playbooks, engine, bus, evidence, audit, AuthService(store, audit))
+    return App(settings, registry, store, runner, playbooks, engine, bus, evidence, audit, AuthService(store, audit),
+               llm_api_key, search_api_key)

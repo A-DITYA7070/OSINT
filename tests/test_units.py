@@ -171,7 +171,7 @@ async def test_mcp_tools(tmp_path, monkeypatch):
     m._app = None
     pbs = await m.list_playbooks()
     allowed = {p["id"]: p["allowed_via_mcp"] for p in pbs}
-    assert allowed == {"passive-domain": True, "standard-domain": False, "active-domain": False}
+    assert allowed == {"passive-domain": True, "standard-domain": True, "active-domain": True}
     assert "error" in await m.recon_start("example.com", playbook="standard-domain")
     assert "error" in await m.recon_start("bad target; id")
     assert (await m.recon_status("nope"))["error"] == "unknown scan"

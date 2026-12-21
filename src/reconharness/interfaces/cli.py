@@ -10,6 +10,7 @@ from typing import Annotated
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 
@@ -61,6 +62,8 @@ def scan(
     scope: Annotated[list[str] | None, typer.Option("--scope", help="Extra in-scope root domain (repeatable)")] = None,
     exclude: Annotated[list[str] | None, typer.Option("--exclude", help="Host to leave out (repeatable)")] = None,
     cidr: Annotated[list[str] | None, typer.Option("--cidr", help="In-scope network range (repeatable)")] = None,
+    name: Annotated[str, typer.Option("--name", "-n", help="A name for this scan")] = "",
+    description: Annotated[str, typer.Option("--description", "-d", help="What this scan is for")] = "",
     fmt: Annotated[str, typer.Option("--format", "-f", help="Comma-separated: md,html,json")] = "md,html",
     out: Annotated[Path | None, typer.Option("--out", "-o", help="Report folder")] = None,
     authorized: Annotated[bool, typer.Option("--i-am-authorized", help="Confirm you may assess this target")] = False,
@@ -91,7 +94,7 @@ def scan(
         raise typer.Exit(2)
     try:
         s = a.engine.create_scan(target, pb_id, extra_domains=scope, cidrs=cidr, attested_authorized=authorized,
-                                 active_opt_in=active)
+                                 active_opt_in=active, name=name, description=description)
     except (InvalidEntity, ValueError, PolicyDenied) as exc:
         console.print(f"[red]{exc}[/]")
         raise typer.Exit(2) from exc
@@ -215,9 +218,9 @@ def pull(
 def scans(limit: int = 20) -> None:
     """List recent scans."""
     a = _app()
-    t = Table("id", "target", "playbook", "status", "created", "entities", "findings")
+    t = Table("id", "name", "target", "playbook", "status", "created", "entities", "findings")
     for s in a.store.list_scans(limit):
-        t.add_row(s.id, s.target, s.playbook, s.status.value, f"{s.created:%Y-%m-%d %H:%M}",
+        t.add_row(s.id, escape(s.name), s.target, s.playbook, s.status.value, f"{s.created:%Y-%m-%d %H:%M}",
                   str(sum(a.store.counts(s.id).values())), str(len(a.store.findings(s.id))))
     console.print(t)
 
@@ -304,6 +307,30 @@ def serve(
     from reconharness.interfaces.api import run_server
 
     run_server(host, port, open_browser, lambda msg: console.print(msg, soft_wrap=True, highlight=False, markup=False))
+
+
+@app.command("mcp-servers")
+def mcp_servers() -> None:
+    """List the external MCP servers in the config and the tools each one offers (starts each server once)."""
+    from reconharness.interfaces.external import ExternalTools
+
+    a = _app("assistant")
+    ext = ExternalTools(a)
+    if not ext:
+        console.print("No external MCP servers are configured. Add them under 'mcp_servers' in config.yaml.")
+        return
+
+    async def go() -> None:
+        await ext.specs()
+
+    asyncio.run(go())
+    for row in ext.describe():
+        console.print(f"[bold]{escape(row['server'])}[/]  [dim]{escape(row['command'])}[/]  "
+                      f"approval: {row['approve']}")
+        if row["error"]:
+            console.print(f"  [red]did not start: {escape(row['error'])}[/]")
+        for name in row["tools"]:
+            console.print(f"  {escape(name)}")
 
 
 # database -------------------------------------------------------------------
@@ -448,6 +475,168 @@ def user_enable(username: str) -> None:
     a = _app()
     _auth_call(a.auth.set_disabled, username, False, by=a.audit.actor)
     console.print("Enabled.")
+
+
+def _assistant(provider: str | None, model: str | None, base_url: str | None, yes: bool, verbose: bool):  # type: ignore[no-untyped-def]  # noqa: ANN202
+    from reconharness.harness import AgentEvent, ProviderError
+    from reconharness.interfaces.assistant import build_agent, provider_from_settings
+
+    a = _app("assistant")
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # one line per model request is noise in a conversation
+    try:
+        prov = provider_from_settings(a, provider, model, base_url)
+    except ProviderError as exc:
+        console.print(f"[red]{exc}[/]")
+        raise typer.Exit(2) from exc
+
+    async def ask_assessor(question: str) -> bool:
+        console.print(f"\n[yellow]{escape(question)}[/]")
+        answer = await asyncio.to_thread(console.input, "[bold]Start this scan? [y/N] [/]")
+        return answer.strip().lower() in ("y", "yes")
+
+    def show(ev: AgentEvent) -> None:
+        if ev.kind == "text":
+            console.print(escape(ev.text), highlight=False)
+        elif ev.kind == "tool" and ev.call is not None:
+            args = ", ".join(f"{k}={v!r}" for k, v in ev.call.args.items())
+            console.print(f"[cyan]> {ev.call.name}[/]([dim]{escape(args[:300])}[/])")
+        elif ev.kind == "result" and (verbose or ev.is_error):
+            colour = "red" if ev.is_error else "dim"
+            console.print(f"[{colour}]  {escape(ev.text[:600])}[/]", highlight=False)
+        elif ev.kind == "declined":
+            console.print("[yellow]  declined[/]")
+        elif ev.kind == "stopped":
+            console.print(f"[yellow]{escape(ev.text)}[/]")
+
+    console.print(f"[dim]Model: {prov.name} / {prov.model}. Scans need your approval"
+                  f"{' (pre-approved with --yes)' if yes else ''}.[/]")
+    return a, build_agent(a, prov, ask=ask_assessor, approve_all=yes, on_event=show)
+
+
+async def _settle_scans() -> None:
+    from reconharness.interfaces.assistant import finish_scans, running_scans
+
+    ids = running_scans()
+    if not ids:
+        return
+    console.print(f"[yellow]{len(ids)} scan(s) still running: {', '.join(ids)}.[/] "
+                  "Waiting for them to finish. Ctrl+C cancels them.")
+    try:
+        await finish_scans()
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        await finish_scans(cancel=True)
+        console.print("Cancelled.")
+
+
+_PROVIDER = typer.Option("--provider", help="local (default: a model on this machine), openai (any compatible "
+                                               "endpoint) or anthropic")
+_MODEL = typer.Option("--model", "-m", help="Model id (default: ai.model in config.yaml)")
+_BASE_URL = typer.Option("--base-url", help="Model endpoint, e.g. http://127.0.0.1:1234/v1 for LM Studio")
+_YES = typer.Option("--yes", help="Approve every scan the assistant starts, at any level, without asking")
+
+
+@app.command()
+def ask(
+    request: Annotated[str, typer.Argument(help="What you want done, in plain words")],
+    provider: Annotated[str | None, _PROVIDER] = None,
+    model: Annotated[str | None, _MODEL] = None,
+    base_url: Annotated[str | None, _BASE_URL] = None,
+    yes: Annotated[bool, _YES] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Show what each tool returned")] = False,
+) -> None:
+    """Give the assistant one request. It plans, runs the tools and reports back."""
+    from reconharness.harness import ProviderError
+
+    _, agent = _assistant(provider, model, base_url, yes, verbose)
+
+    async def go() -> None:
+        try:
+            await agent.ask(request)
+        except ProviderError as exc:
+            console.print(f"[red]{exc}[/]")
+        await _settle_scans()
+
+    asyncio.run(go())
+
+
+@app.command()
+def chat(
+    provider: Annotated[str | None, _PROVIDER] = None,
+    model: Annotated[str | None, _MODEL] = None,
+    base_url: Annotated[str | None, _BASE_URL] = None,
+    yes: Annotated[bool, _YES] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Show what each tool returned")] = False,
+) -> None:
+    """Work with the assistant in a conversation. Type exit to leave."""
+    from reconharness.harness import ProviderError
+
+    _, agent = _assistant(provider, model, base_url, yes, verbose)
+
+    async def go() -> None:
+        while True:
+            try:
+                line = (await asyncio.to_thread(console.input, "\n[bold green]you>[/] ")).strip()
+            except (EOFError, KeyboardInterrupt):
+                break
+            if line.lower() in ("exit", "quit", "/exit", "/quit"):
+                break
+            if not line:
+                continue
+            try:
+                await agent.ask(line)
+            except ProviderError as exc:
+                console.print(f"[red]{exc}[/]")
+        await _settle_scans()
+
+    asyncio.run(go())
+
+
+@app.command()
+def review(
+    scan_id: Annotated[str, typer.Argument(help="Scan to review (see 'reconharness scans')")],
+    provider: Annotated[str | None, _PROVIDER] = None,
+    model: Annotated[str | None, _MODEL] = None,
+    base_url: Annotated[str | None, _BASE_URL] = None,
+    search: Annotated[bool, typer.Option("--search/--no-search", help="Let the model use web search")] = True,
+    external: Annotated[bool, typer.Option("--external", help="Let the model run the tools of the external MCP "
+                                           "servers in the config. They send traffic of their own.")] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Show what each tool returned")] = False,
+) -> None:
+    """AI review of a finished scan: the model reads everything found, records what was missed, proposes next steps."""
+    from reconharness.harness import AgentEvent, ProviderError
+    from reconharness.interfaces.assistant import provider_from_settings
+    from reconharness.interfaces.review import run_review
+
+    a = _app("assistant")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    if a.store.get_scan(scan_id) is None:
+        console.print(f"[red]No scan {escape(scan_id)}.[/]")
+        raise typer.Exit(2)
+
+    def show(ev: AgentEvent) -> None:
+        if ev.kind == "tool" and ev.call is not None:
+            args = ", ".join(f"{k}={v!r}" for k, v in ev.call.args.items())
+            console.print(f"[cyan]> {ev.call.name}[/]([dim]{escape(args[:300])}[/])")
+        elif ev.kind == "result" and (verbose or ev.is_error):
+            console.print(f"[{'red' if ev.is_error else 'dim'}]  {escape(ev.text[:600])}[/]", highlight=False)
+        elif ev.kind == "stopped":
+            console.print(f"[yellow]{escape(ev.text)}[/]")
+
+    async def go() -> None:
+        try:
+            prov = provider_from_settings(a, provider, model, base_url)
+            console.print(f"[dim]AI review of {scan_id} by {prov.name} / {prov.model}"
+                          f"{'' if search and a.settings.search.enabled else ', web search off'}.[/]")
+            res = await run_review(a, scan_id, prov, search=search, external=external, on_event=show)
+        except ProviderError as exc:
+            console.print(f"[red]{exc}[/]")
+            raise typer.Exit(1) from exc
+        console.print()
+        console.print(escape(res.summary), highlight=False)
+        console.print(f"\n[bold]{len(res.recorded)} finding(s) recorded[/] · {res.searches} search(es) · "
+                      f"{res.steps} step(s). They are in 'reconharness findings {scan_id}' and the report.")
+
+    asyncio.run(go())
 
 
 @app.command()

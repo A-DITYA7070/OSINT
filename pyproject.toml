@@ -19,6 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+anthropic = ["anthropic>=1.0"]  # only for Claude as the model; local and OpenAI-compatible models need no extra package
 dev = ["pytest>=8", "pytest-asyncio>=0.23", "ruff>=0.5", "mypy>=1.10", "types-PyYAML", "import-linter>=2.0"]
 
 [project.scripts]
@@ -62,6 +63,12 @@ root_package = "reconharness"
 name = "Kernel never imports modules"
 type = "forbidden"
 source_modules = ["reconharness.core", "reconharness.sdk"]
+forbidden_modules = ["reconharness.modules", "reconharness.interfaces"]
+
+[[tool.importlinter.contracts]]
+name = "The AI harness knows no interface and no module"
+type = "forbidden"
+source_modules = ["reconharness.harness"]
 forbidden_modules = ["reconharness.modules", "reconharness.interfaces"]
 
 [[tool.importlinter.contracts]]

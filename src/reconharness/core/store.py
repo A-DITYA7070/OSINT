@@ -100,13 +100,17 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS ix_sessions_user ON sessions(user_id)
 """),
+    (3, """
+ALTER TABLE scans ADD COLUMN name TEXT NOT NULL DEFAULT '';
+ALTER TABLE scans ADD COLUMN description TEXT NOT NULL DEFAULT ''
+"""),
 ]
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 
 # Every table and its columns, in copy order. Used to move a whole database (SQLite -> Postgres).
 TABLES: dict[str, tuple[str, ...]] = {
     "scans": ("id", "target", "playbook", "status", "scope_domains", "scope_cidrs", "max_mode", "created",
-              "finished", "error", "created_by"),
+              "finished", "error", "created_by", "name", "description"),
     "entities": ("id", "scan_id", "type", "value", "attrs", "scope", "sources", "depth", "first_seen", "last_seen"),
     "relations": ("scan_id", "src", "dst", "type", "source"),
     "evidence": ("id", "scan_id", "module", "job_id", "path", "sha256", "size", "content_type", "ts"),
@@ -138,6 +142,7 @@ def _rdt(v: str) -> datetime:
 class StoreBackend(Protocol):
     def create_scan(self, scan: Scan) -> None: ...
     def update_scan(self, scan: Scan) -> None: ...
+    def describe_scan(self, scan_id: str, name: str, description: str) -> None: ...
     def get_scan(self, scan_id: str) -> Scan | None: ...
     def list_scans(self, limit: int = 50) -> list[Scan]: ...
     def upsert_entity(self, entity: Entity, source: str) -> tuple[Entity, bool]: ...
@@ -221,11 +226,14 @@ class SqlStore:
     def create_scan(self, scan: Scan) -> None:
         self._x(
             "INSERT INTO scans (id,target,playbook,status,scope_domains,scope_cidrs,max_mode,created,finished,error,"
-            "created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "created_by,name,description) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (scan.id, scan.target, scan.playbook, scan.status.value, json.dumps(scan.scope_domains),
              json.dumps(scan.scope_cidrs), scan.max_mode.value, _dt(scan.created), _dt(scan.finished), scan.error,
-             scan.created_by),
+             scan.created_by, scan.name, scan.description),
         )
+
+    def describe_scan(self, scan_id: str, name: str, description: str) -> None:
+        self._x("UPDATE scans SET name=?, description=? WHERE id=?", (name, description, scan_id))
 
     def update_scan(self, scan: Scan) -> None:
         self._x(
@@ -238,7 +246,7 @@ class SqlStore:
             id=r["id"], target=r["target"], playbook=r["playbook"], status=ScanStatus(r["status"]),
             scope_domains=json.loads(r["scope_domains"]), scope_cidrs=json.loads(r["scope_cidrs"]),
             max_mode=Mode(r["max_mode"]), created=_rdt(r["created"]), finished=_pdt(r["finished"]),
-            error=r["error"], created_by=r["created_by"],
+            error=r["error"], created_by=r["created_by"], name=r["name"] or "", description=r["description"] or "",
         )
 
     def get_scan(self, scan_id: str) -> Scan | None:

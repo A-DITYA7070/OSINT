@@ -74,7 +74,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 label.field { display: block; margin-bottom: 16px; }
 label.field > span { display: block; font-weight: 600; margin-bottom: 4px; }
 label.field > small { display: block; color: var(--muted); margin-bottom: 6px; }
-input[type=text], input[type=password], select { width: 100%; font: inherit; color: var(--text); background: var(--bg);
+input[type=text], input[type=password], select, textarea { width: 100%; font: inherit; color: var(--text); background: var(--bg);
   border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; }
 select { width: auto; }
 .form { max-width: 720px; }
@@ -147,3 +147,31 @@ button.wide { width: 100%; }
 .narrow { max-width: 460px; }
 td .row { gap: 6px; }
 td button { padding: 3px 10px; font-size: 12.5px; }
+
+/* assistant */
+.chat { display: flex; flex-direction: column; gap: 10px; margin: 16px 0; }
+.msg { border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; background: var(--panel); }
+.msg.you { background: var(--panel2); align-self: flex-end; max-width: 80%; }
+.msg.step { border-style: dashed; color: var(--muted); padding: 6px 12px; overflow-wrap: anywhere; }
+.msg.step.bad { border-color: #6b2c29; color: #f0b1ac; }
+.msg.step summary { cursor: pointer; }
+.msg.step pre.raw { margin: 8px 0 2px; max-height: 240px; }
+.msg.ask { border-color: var(--warn); background: #231d10; display: flex; flex-direction: column; gap: 10px; }
+.who2 { display: block; font-size: 11.5px; text-transform: uppercase; letter-spacing: .4px; color: var(--muted); margin-bottom: 2px; }
+.pre { white-space: pre-wrap; }
+.chatbox { position: sticky; bottom: 12px; display: flex; flex-direction: column; gap: 10px; box-shadow: 0 -6px 24px rgba(0, 0, 0, .35); }
+.chatbox textarea { width: 100%; resize: vertical; }
+.msg.ask .badge { align-self: flex-start; }
+.scanstrip { border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); padding: 10px 14px;
+  margin-top: 14px; display: flex; flex-direction: column; gap: 6px; position: sticky; top: 60px; z-index: 4; }
+.pulse { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); animation: pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
+.badge.ai { border-color: var(--accent); color: var(--accent); margin-left: 8px; }
+.review { display: flex; flex-direction: column; gap: 8px; margin: 12px 0; border-color: var(--accent); }
+.review summary { cursor: pointer; color: var(--muted); margin-bottom: 6px; }
+.chip.tool { display: inline-block; margin: 1px 4px 1px 0; padding: 0 7px; border: 1px solid var(--line, #2a3340); border-radius: 9px;
+  background: transparent; color: var(--info); font: inherit; font-size: 12px; cursor: pointer; }
+.chip.tool:hover { border-color: var(--info); }
+.scan-desc { margin: 4px 0 8px; color: var(--muted); max-width: 80ch; }
+dialog.dlg { color: var(--text); width: min(560px, 92vw); border: 1px solid var(--line); }
+dialog.dlg::backdrop { background: rgba(0, 0, 0, .55); }

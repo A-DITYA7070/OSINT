@@ -125,17 +125,38 @@ async def test_active_tools_run_only_in_an_opted_in_active_scan(tmp_path):
     assert "## Open services" in md and ":6379/tcp" in md
 
 
-async def test_mcp_can_never_start_an_active_scan(tmp_path, monkeypatch):
+async def test_mcp_scan_level_is_the_assessors_decision(tmp_path, monkeypatch):
     monkeypatch.setenv("RH_HOME", str(tmp_path))
-    (tmp_path / "config.yaml").write_text("mcp_max_mode: active\n")
+    monkeypatch.setenv("RH_EGRESS", "off")
     import reconharness.interfaces.mcp_server as m
 
     m._app = None
     try:
+        a = m.app()
+        assert a.settings.mcp_max_mode == Mode.ACTIVE  # no level is closed by default
+
+        async def idle(scan_id, exclude=None):  # noqa: ANN001, ANN202 - the decision is under test, not the scan
+            return None
+
+        monkeypatch.setattr(a.engine, "run_scan", idle)
+        # the decision has to be stated: without it the scan does not start
+        assert "error" in await m.recon_start("example.com", playbook="standard-domain")
         out = await m.recon_start("example.com", playbook="active-domain", user_confirmed_authorized=True)
         assert "error" in out and "switched on" in out["error"]
-        assert "error" in await m.recon_start("example.com", playbook="standard-domain")
+        # stated: it starts, and the audit log records who decided what
+        out = await m.recon_start("example.com", playbook="active-domain", user_confirmed_authorized=True,
+                                  active_scan=True)
+        assert out["max_mode"] == "active" and out["status"] == "running"
+        created = next(e for e in a.audit.entries(out["scan_id"]) if e.action == "scan.created")
+        assert created.detail["active_opt_in"] is True and created.interface == "mcp"
+        assert (await m.list_scans())["scans"][0]["scan_id"] == out["scan_id"]
+        # an installation can still set its own limit in config.yaml
+        a.settings.mcp_max_mode = Mode.PASSIVE
+        capped = await m.recon_start("example.com", playbook="active-domain", user_confirmed_authorized=True,
+                                     active_scan=True)
+        assert "error" in capped and "mcp_max_mode" in capped["error"]
     finally:
+        m._tasks.clear()
         m._app = None
 
 

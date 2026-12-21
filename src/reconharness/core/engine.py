@@ -18,6 +18,7 @@ from typing import Any
 
 from reconharness.core.audit import AuditLog
 from reconharness.core.bus import EventBus, Events
+from reconharness.core.dedup import consolidate
 from reconharness.core.playbook import Playbook
 from reconharness.core.policy import Policy, PolicyDenied, ScopeRules
 from reconharness.core.registry import Registry
@@ -40,6 +41,17 @@ from reconharness.sdk.module import Collector, GraphView, Module, ReportData, Ru
 log = logging.getLogger(__name__)
 
 BATCH_WINDOW = 1.5  # seconds to wait for more inputs before flushing a batch
+
+
+def clean_label(text: str, limit: int, keep_lines: bool = False) -> str:
+    """A name or description as typed, minus control characters and surplus space, cut to a limit."""
+    text = "".join(ch if ch.isprintable() or (keep_lines and ch == "\n") else " " if ch.isspace() else ""
+                   for ch in str(text or ""))
+    if keep_lines:
+        text = "\n".join(" ".join(ln.split()) for ln in text.strip().splitlines())
+    else:
+        text = " ".join(text.split())
+    return text[:limit].strip()
 
 
 @dataclass
@@ -122,6 +134,8 @@ class Engine:
         attested_authorized: bool = False,
         active_opt_in: bool = False,
         actor: str | None = None,
+        name: str = "",
+        description: str = "",
     ) -> Scan:
         root = validate_target(target)
         if playbook_id not in self.playbooks:
@@ -136,11 +150,13 @@ class Engine:
             raise
         domains = sorted({root, *(validate_target(d) for d in (extra_domains or []))})
         scan = Scan(target=root, playbook=pb.id, scope_domains=domains, scope_cidrs=cidrs or [],
-                    max_mode=pb.max_mode, created_by=actor or self.audit.actor)
+                    max_mode=pb.max_mode, created_by=actor or self.audit.actor,
+                    name=clean_label(name, 120), description=clean_label(description, 2000, keep_lines=True))
         self.store.create_scan(scan)
         if scan.created_by:
             self._actors[scan.id] = scan.created_by
         self._rec("scan.created", scan.id, actor=actor, target=root, playbook=pb.id, max_mode=pb.max_mode.value,
+                          name=scan.name,
                           scope_domains=domains, scope_cidrs=scan.scope_cidrs,
                           attested_authorized=attested_authorized,
                           active_opt_in=active_opt_in and pb.max_mode == Mode.ACTIVE)
@@ -244,6 +260,17 @@ class Engine:
                     await self.bus.emit(Events.FINDING_CREATED, scan_id, severity=f.severity.value, title=f.title)
         return added
 
+    def describe_scan(self, scan_id: str, name: str, description: str, actor: str | None = None) -> Scan:
+        """Change a scan's name and description. The scan's data is untouched; the change is audited."""
+        if self.store.get_scan(scan_id) is None:
+            raise ValueError(f"no scan {scan_id}")
+        name, description = clean_label(name, 120), clean_label(description, 2000, keep_lines=True)
+        self.store.describe_scan(scan_id, name, description)
+        self._rec("scan.described", scan_id, actor=actor, name=name, description=description[:300])
+        scan = self.store.get_scan(scan_id)
+        assert scan is not None
+        return scan
+
     def report_data(self, scan_id: str) -> ReportData:
         scan = self.store.get_scan(scan_id)
         if scan is None:
@@ -259,12 +286,16 @@ class Engine:
             if j.started and j.finished:
                 m["seconds"] += (j.finished - j.started).total_seconds()
         duration = (scan.finished - scan.created).total_seconds() if scan.finished else None
+        job_rows = [{"module": k, **v} for k, v in sorted(per_module.items())]
+        # one row per real asset and per finding, each marked with the tools that found it
+        c = consolidate(self.store.entities(scan_id), self.store.findings(scan_id), self.store.relations(scan_id),
+                        job_rows)
         return ReportData(
-            scan=scan, entities=self.store.entities(scan_id), relations=self.store.relations(scan_id),
-            findings=self.store.findings(scan_id),
+            scan=scan, entities=c.entities, relations=c.relations, findings=c.findings,
+            attribution=c.attribution, merged=c.merged,
             # file name only: reports get shared, and local paths are nobody else's business
             evidence=[ev.model_copy(update={"path": Path(ev.path).name}) for ev in self.store.evidence(scan_id)],
-            jobs=[{"module": k, **v} for k, v in sorted(per_module.items())],
+            jobs=job_rows,
             stats={"counts": self.store.counts(scan_id), "duration_seconds": duration},
         )
 

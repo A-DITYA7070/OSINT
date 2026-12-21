@@ -1,16 +1,39 @@
 # reconharness
 
-Modular, model-agnostic OSINT recon platform. A small kernel loads plug-in modules, runs open-source
-recon tools in hardened Docker containers **in parallel**, builds an entity graph, turns it into
-evidence-backed findings, and writes reports. Drive it from the **web UI**, the **CLI** or any
-**MCP client** (Claude Desktop, Cursor, local agents).
+reconharness is an OSINT and reconnaissance platform for authorised security assessments. Give it a
+root domain and it maps what that organisation exposes to the internet, then reports every asset and
+exposure it found with the evidence behind it.
 
-> Milestone 3: SDK + kernel + web UI + CLI + MCP server, 37 collectors (30 run inside a Kali image:
-> 16 passive, 10 standard, 11 active), 12 analyzers, Markdown/HTML/JSON reports, an egress guard on every
-> tool container, PostgreSQL or SQLite storage, and user accounts with roles. The job queue, the AI
-> harness and web search come later.
+**What it finds**
 
-## Quick start (Linux server)
+- Subdomains, IP addresses, DNS records and registration details
+- Web endpoints, with status, technology and whether they answer without sign-in
+- Open services and scanner matches (active scans only)
+- Exposed keys and credentials in public repositories and served pages, stored redacted
+- Public repositories, cloud storage named after the target, email addresses, archived URLs
+
+**How it works**
+
+- **37 built-in collectors** run open-source recon tools in hardened Docker containers, in parallel.
+  30 run inside a Kali image. Each is passive, standard or active.
+- **The assessor sets the scan level.** Passive sends nothing to the target. Standard adds DNS lookups
+  and one web request per host. Active adds port, TLS, content and vulnerability scans. The choice is
+  made per scan and written to the audit log.
+- **One row per asset.** Results from overlapping tools are merged, and every asset and finding shows
+  which tools found it.
+- **Evidence and audit.** Raw tool output is kept content-addressed; every action is in a hash-chained
+  audit log.
+- **AI assistant, any model.** A local model (Ollama by default), any OpenAI-compatible endpoint, or
+  Claude drives the same tool set in plain language, reviews finished scans, and runs search-engine
+  reconnaissance. No model is required for scanning.
+- **Open to other tools.** A tool is added with one YAML manifest. External MCP servers such as
+  osint-mcp plug into the assistant.
+- **Three ways in:** web UI with user accounts and roles, CLI, and an MCP server for any MCP client.
+- **Storage:** PostgreSQL or a single SQLite file.
+
+Use it only on targets you are authorised to assess.
+
+## Quick start
 
 Requirements: Python 3.12+, [uv](https://docs.astral.sh/uv/), Docker.
 
@@ -40,9 +63,89 @@ uv run reconharness serve
 
 Reports land in `~/.reconharness/reports/<scan_id>/` (`report.md`, `report.html`; add `-f md,html,json`).
 
-Other commands: `scans`, `findings <scan_id>`, `report <scan_id> --fmt html --out r.html`, `playbooks`, `mcp`,
+Other commands: `ask`, `chat`, `scans`, `findings <scan_id>`, `report <scan_id> --fmt html --out r.html`, `playbooks`, `mcp`,
 `evidence <scan_id> [--verify]`, `audit [--scan <scan_id>] [--verify]`, `db status|up|stop|migrate-sqlite`,
 `user add|list|passwd|role|disable|enable`.
+
+## How to use
+
+### 1. Set up (once)
+
+Requirements: Python 3.12+, [uv](https://docs.astral.sh/uv/) and Docker (Docker Desktop on Windows).
+For the AI assistant, [Ollama](https://ollama.com) with a tool-capable model.
+
+```bash
+uv sync --extra dev                         # Python dependencies into .venv
+uv run reconharness pull                    # tool images; builds the Kali image (several minutes)
+uv run reconharness db up                   # optional: PostgreSQL in Docker instead of SQLite
+uv run reconharness user add <name> --role admin   # your account; you choose the password
+ollama pull llama3.1:8b                     # optional: a local model for the assistant
+```
+
+On Windows, run the same commands in a terminal in the project folder, or call the program directly:
+`.venv\Scripts\reconharness.exe <command>`.
+
+### 2. Start the server
+
+```bash
+uv run reconharness serve                   # web UI on http://127.0.0.1:8765
+```
+
+Docker must be running. Sign in with the account from step 1.
+
+### 3. Run a scan
+
+In the UI, open **New scan**:
+
+1. Give the scan a name and description (optional), and enter the root domain.
+2. Add extra in-scope domains or hosts to leave out, if any.
+3. Choose the depth: **Passive** or **Standard**, and switch on **Active scanning** when the
+   engagement allows it. Standard and active scans ask you to confirm you are authorised.
+4. Optionally tick **AI review when the scan finishes**.
+5. Start. The scan page updates live.
+
+The same from the command line:
+
+```bash
+uv run reconharness scan example.com -p passive-domain --name "Q1 external review"
+uv run reconharness scan example.com --i-am-authorized             # standard
+uv run reconharness scan example.com --i-am-authorized --active    # active
+```
+
+### 4. Read the results
+
+On the scan page:
+
+- **Tiles** count each kind of asset; select one to list every item.
+- **Findings** lists what the analyzers and the AI review flagged, highest severity first.
+- **Assets** lists everything found, one row per asset, with a filter by type, scope, text and tool.
+- **Found by tool** shows what each tool contributed and what only that tool found.
+- **Activity** and **Evidence** show what ran and the raw output behind each result.
+- **Open report**, **Markdown** and **JSON** export the full inventory.
+
+Command line: `reconharness scans`, `findings <scan_id>`, `report <scan_id> --fmt html --out r.html`.
+
+### 5. Use the assistant (optional)
+
+Open **Assistant**, pick a model, and ask in plain language:
+
+- "Run a passive scan of example.com and list every exposed secret."
+- "Which hosts in the last scan answer without sign-in?"
+
+Each scan the model wants to start, and each external tool it wants to run, appears as an approval
+card first. **AI review** on a scan page has the model read everything the tools found, record what
+they missed and propose next steps. Command line: `reconharness ask "..."`, `reconharness chat`,
+`reconharness review <scan_id>`.
+
+### 6. Connect an MCP client (optional)
+
+Point Claude Desktop, Cursor or another MCP client at `reconharness mcp` (see [MCP](#mcp)). To give
+the assistant more tools, add an external MCP server (see [External MCP servers](#external-mcp-servers)).
+
+### 7. Check the record
+
+`reconharness audit --verify` checks the audit log's hash chain; `reconharness evidence <scan_id> --verify`
+checks every piece of raw output against its hash. The **Audit log** page shows the same entries.
 
 ## How a scan runs
 
@@ -77,7 +180,8 @@ JSON carry the same data.
 
 | Section | Contents |
 |---|---|
-| Findings | Analyzer results, with the entities and evidence each is based on |
+| Which tool found what | Per tool: assets reported, assets only that tool reported, the breakdown by kind, findings, runs and failures |
+| Findings | Analyzer results, with the entities and evidence each is based on and the tools that found them |
 | Exposed keys and credentials | Kind, redacted hint, length, file, line and commit of every secret found |
 | Access without sign-in | Endpoints that answered an anonymous request with content; services that accept a connection without a password |
 | Web endpoints | Every in-scope URL with status, sign-in state, title, technology. Archived URLs are listed and marked as not requested by the scan |
@@ -107,6 +211,22 @@ enough). Without one, only the organisation lookup runs, at 60 requests an hour.
 Not covered: passwords from breach data (needs a licensed source), secrets in third-party
 repositories, and repositories larger than the 256 MB work area.
 
+### One row per asset, and who found it
+
+Tools overlap: five subdomain tools report the same host, two secret scanners flag the same key, an
+archive lists the `http://` and `https://` copy of one page. The report, the UI and the MCP tools show
+each asset once and list every tool that reported it in a **Found by** column.
+
+- Rows that differ only in spelling are folded into one: letter case, a trailing dot or slash, a default
+  port, a fragment. An archived address that was never requested counts once for `http` and `https`; an
+  archived address the scan also requested joins the requested row. A secret with the same redacted
+  value in the same file is one secret, whichever scanner or commit showed it.
+- Findings with the same wording are merged at the higher severity, with the assets and evidence of both.
+- The summary states how many duplicates were folded. Stored data is untouched: the raw rows, the
+  evidence and the audit log stay as the tools wrote them.
+- In the UI, the **Found by tool** tab on a scan lists each tool's share. Selecting a tool lists what it
+  found; the same filter is `GET /api/scans/<id>/entities?source=<tool>`.
+
 ## Scan depth and the active switch
 
 | Depth | What reaches the target | Needs |
@@ -118,8 +238,10 @@ repositories, and repositories larger than the 256 MB work area.
 Active scanning is one switch on the New scan form in the UI and one flag (`--active`) in the CLI. It is off
 by default and is decided per scan. The engine checks both conditions when the scan is created, so no
 interface can skip them; a refused start is written to the audit log as `scan.denied`, and an accepted one
-records `active_opt_in: true` with who started it. MCP clients can never start an active scan, whatever
-`mcp_max_mode` says. Set `allow_active: false` in the config to switch it off for the whole installation.
+records `active_opt_in: true` with who started it. The same two decisions apply on every interface: the
+web UI, the CLI, MCP clients and the built-in assistant. The code does not pick a level for the assessor.
+An installation can set its own limits in the config (`allow_active: false`, `mcp_max_mode`); both are
+open by default.
 
 Active tools exclude denial-of-service, brute-force and fuzzing checks, but they are loud: expect entries
 in the target's logs and alerts from its monitoring. Scanner output is a lead to confirm by hand.
@@ -139,6 +261,13 @@ Pages: **Scans**, **New scan** (target, scope, depth, the active switch, the per
 - Scans run inside the server process: stopping the server stops them (their containers are removed and
   the scan is marked cancelled). `--host 0.0.0.0` exposes it to the network without TLS, so passwords
   and session cookies cross the network in clear text; keep it behind a VPN or a TLS proxy.
+
+### Naming a scan
+
+A scan takes an optional name and description: on the New scan form, with `--name` and `--description`
+on `reconharness scan`, and as `name` and `description` on the `recon_start` MCP tool. Both show in the
+scan list, on the scan page and at the top of the report. **Name this scan** on a scan page changes
+them at any time; the change is written to the audit log and the scan's data is untouched.
 
 ### Users and roles
 
@@ -286,6 +415,121 @@ to clean values and `"$.plugins[keys]"` to take the key names of an object. Unma
 Python modules: subclass `Collector`, `Parser`, `Analyzer` or `Reporter` from `reconharness.sdk` and
 register them through the `reconharness.modules` entry point in your package.
 
+## AI assistant
+
+A model plans the work, calls the reconharness tools and reports back. The assessor stays in charge of
+what runs.
+
+```bash
+uv run reconharness ask "Run a passive scan of example.com and list every exposed secret and open endpoint"
+uv run reconharness chat                      # a conversation; type exit to leave
+```
+
+In the web UI the same assistant is the **Assistant** page (admins and testers). Each signed-in user has
+their own conversation; a scan the model requests appears as a card with **Approve and start** and
+**Decline**, and only that user can answer it. Scans it starts show up on the Scans page under that
+user's name. A strip at the top of the page lists every scan started from the conversation with its
+live state (running, completed), asset and finding counts and elapsed time, updating on its own.
+
+Every scan the model wants to start is shown to you first (target, playbook, level, scope). Your answer
+sets the authorisation and active-scan flags; the model has no way to set them. Passive, standard and
+active are all available: you decide per scan. `--yes` approves every scan in advance for unattended
+runs. Each request, tool call and scan decision is written to the audit log: under the `assistant`
+interface and the OS user from the command line, under `ui` and the signed-in user from the web page.
+
+**The model is a setting, and no vendor is required.** Out of the box the assistant uses an
+open-source model running on this machine, so no account, no key and no scan data leaving the host. The
+agent loop, the tools, the approval step and the audit trail are the same for every model; one adapter
+per API family lives in `harness/providers.py`.
+
+| Provider | Covers | Setup |
+|---|---|---|
+| `local` (default) | Open-source models on this machine through Ollama, LM Studio, vLLM or llama.cpp | `ollama pull llama3.1:8b` (the default model) |
+| `openai` | Any OpenAI-compatible endpoint, self-hosted or hosted | `base_url`, a model name, and a key if the endpoint needs one |
+| `anthropic` | Claude models, optional | `pip install 'reconharness[anthropic]'`, then `ant auth login` or `ANTHROPIC_API_KEY` |
+
+```yaml
+# ~/.reconharness/config.yaml (all optional)
+ai:
+  provider: local              # local | openai | anthropic
+  model: llama3.1:8b           # any local model that supports tool calling: qwen3, mistral-small, gpt-oss ...
+  # base_url: http://127.0.0.1:1234/v1     # LM Studio; the default is Ollama on http://127.0.0.1:11434/v1
+  max_steps: 40                # model turns per request
+  # max_result_chars: 12000    # longest tool result handed to the model (local default 12000)
+```
+
+Per run: `--provider`, `--model`, `--base-url`, or `RH_AI_PROVIDER`, `RH_AI_MODEL`, `RH_AI_BASE_URL`.
+
+Notes for local models:
+- The model must support tool calling. `ollama show <model>` lists `tools` under capabilities.
+- Larger models plan better. An 8B model handles single requests; use a 20B+ model for multi-step work.
+- Give the model room: the tool definitions and results need a context window of 16k tokens or more
+  (`OLLAMA_CONTEXT_LENGTH=16384` for Ollama).
+
+For a hosted endpoint, the API key goes in the `llm_api_key` secret (`secrets.yaml` or
+`RH_SECRET_LLM_API_KEY`); it is used for the model only and is never passed to a scan module. With a
+hosted model, the tool results the model reads (asset names, findings, redacted secrets) are sent to
+that provider.
+
+### AI review, web search and the model picker
+
+- **Model picker**: the Assistant page lists the configured model and every tool-capable model the local
+  endpoint serves. Each user's choice is kept; `--model` does the same on the command line.
+- **AI review**: `reconharness review <scan_id>` or the **AI review** button on a scan. The model reads
+  everything the tools found, triages it, searches for what the scan missed and records its own
+  findings, marked **AI-assessed**, with a summary and next steps. A review never starts a scan.
+  A scan started with "AI review when the scan finishes" runs it automatically.
+- **Web search**: the `web_search` tool gives the model search-engine reconnaissance (dorking).
+
+```yaml
+search:
+  enabled: true
+  engine: duckduckgo      # duckduckgo | brave | google | searxng
+  # google_cx: <id>       # google: Programmable Search Engine id
+  # base_url: http://127.0.0.1:8888   # searxng
+```
+
+`duckduckgo` needs no key but answers automated queries with a challenge from many networks;
+reconharness reports that as an error and does not work around it. For dependable results use `brave`
+or `google` (API key in the `search_api_key` secret) or your own `searxng` instance.
+
+### External MCP servers
+
+The assistant and the AI review can also call tools from other MCP servers, for example
+[osint-mcp](https://pypi.org/project/osint-mcp/). A server is a command reconharness starts and talks
+to over stdio, once per call.
+
+```yaml
+mcp_servers:
+  osint:
+    command: docker
+    args: [run, -i, --rm, --cap-drop=ALL, --security-opt, no-new-privileges, reconharness/osint-mcp:latest]
+    approve: ask            # ask: the assessor approves each call. always: no prompt
+    exclude: [osint_config_set, osint_config_get, osint_config_list]   # tools not offered to the model
+    # env: { SHODAN_KEY: "..." }   # passed to the server only
+    timeout: 300
+```
+
+Build the osint-mcp image once (it runs the package in a container on top of the Kali image, pinned to
+a reviewed version, with its installer switched off):
+
+```bash
+reconharness pull
+docker build -t reconharness/osint-mcp:latest src/reconharness/modules/docker/osint-mcp
+reconharness mcp-servers      # lists each server and its tools
+```
+
+What to know before switching one on:
+
+- External tools are not reconharness modules. They run outside the scope check and the egress guard,
+  and some send traffic to the target (`osint_port_scan` runs nmap). The control is the assessor: each
+  call shows the server, tool and arguments and waits for approval. An AI review runs them only when the
+  person starting it allows it (`--external`, or the prompt in the UI). Every call is in the audit log.
+- Output is treated as data. Key-shaped values are redacted before the model or the store sees them.
+- When a call names a scan, the output is kept as evidence and the in-scope hosts and addresses in it
+  join the scan's assets, attributed to `<server>:<tool>` in the Found by column.
+- A server that fails to start costs only its own tools; the assistant carries on.
+
 ## MCP
 
 ```json
@@ -296,11 +540,17 @@ register them through the `reconharness.modules` entry point in your package.
 }
 ```
 
-Tools: `list_playbooks`, `list_modules`, `recon_start`, `recon_status`, `recon_cancel`, `graph_query`,
-`get_findings`, `get_evidence`, `report_generate`. Scans run in the background; poll with `recon_status`.
-MCP clients can only start playbooks up to `mcp_max_mode` (default **passive**), set by you in
-`~/.reconharness/config.yaml`; a model cannot raise it. Above passive, `recon_start` also needs
-`user_confirmed_authorized=true`. Active scans cannot be started over MCP at all.
+Tools: `list_playbooks`, `list_modules`, `list_scans`, `recon_start`, `recon_status`, `recon_wait`,
+`recon_cancel`, `graph_query`, `get_findings`, `get_evidence`, `report_generate`, `web_search`,
+`record_finding`. The built-in assistant
+calls this same tool set. The server speaks standard MCP over stdio, so any MCP client can drive it
+with any model: Claude Desktop, Cursor, LM Studio, Open WebUI, or your own agent. Scans run in the background; `recon_wait` blocks until a scan finishes or a
+timeout passes.
+
+Every level is available over MCP. `recon_start` carries the assessor's decision in two parameters:
+`user_confirmed_authorized=true` for standard and active playbooks, plus `active_scan=true` for active
+ones. An MCP client sets them on the assessor's instruction, so keep the client's tool-approval prompt
+on for `recon_start`. `mcp_max_mode` in the config lowers the ceiling for an installation that wants one.
 
 ## Configuration
 
@@ -310,7 +560,7 @@ MCP clients can only start playbooks up to `mcp_max_mode` (default **passive**),
 max_workers: 8
 database_url: null           # unset: SQLite file. postgresql://user@host:port/dbname for PostgreSQL
 default_playbook: standard-domain
-mcp_max_mode: passive        # passive | light | active (active scans still cannot start over MCP)
+mcp_max_mode: active         # passive | light | active: highest level an MCP client may start
 allow_active: true           # false: nobody can start an active scan from this installation
 ui_host: 127.0.0.1
 ui_port: 8765
@@ -319,6 +569,7 @@ egress: enforce              # enforce | off (off: tool containers get unrestric
 egress_allow_private: false  # true: private addresses are reachable (internal tests, labs)
 extra_module_dirs: []
 extra_playbook_dirs: []
+mcp_servers: {}              # external MCP servers for the assistant, see "External MCP servers"
 ```
 
 Secrets: `~/.reconharness/secrets.yaml` (chmod 600) or `RH_SECRET_<NAME>` environment variables.
@@ -383,13 +634,15 @@ src/reconharness/
   sdk/          public contracts: models, entity types, module interfaces, tool manifest schema
   core/         kernel: registry, event bus, scheduler/engine, policy, store (SQLite + PostgreSQL),
                 auth (users, roles, sessions), audit, runner, config
+  harness/      AI harness: model providers (Anthropic, OpenAI-compatible), agent loop, approval gate
   modules/      built-in modules (import only from sdk): collectors, parsers, analyzers, reporters,
                 manifests/*.yaml, playbooks/*.yaml
   interfaces/   CLI, MCP server, REST API (api.py), database admin (dbadmin.py) and the web UI (web/)
 tests/
 ```
 
-Dependency rule (enforced with import-linter): `modules → sdk ← core`; the kernel never imports modules.
+Dependency rule (enforced with import-linter): `modules → sdk ← core`; the kernel never imports modules,
+and the AI harness imports no interface and no module.
 
 ## Development
 
